@@ -50,6 +50,35 @@ final class PublicIPInfoClientTests: XCTestCase {
     }
   }
 
+  func testMapsInternetDataWithoutKey() async throws {
+    PublicIPInfoURLProtocol.configure([
+      .init(body: """
+      {"ip":"8.8.8.8","is_bogon":false,"is_tor":false,"is_relay":false,"is_anycast":true,"location":{"continent":"NA","continent_name":"North America","country":"US","country_name":"United States","timezone":"America/Los_Angeles","currency_code":"USD","currency_name":"Dollar","currency_symbol":"$","flag_emoji":"🇺🇸","flag_unicode":"U+1F1FA U+1F1F8"},"tor":{},"relay":{},"asn":{"asn":15169,"name":"Google LLC","domain":"google.com","prefix":"8.8.8.0/24","country":"US","rpki_status":"valid"},"hostname":"dns.google"}
+      """),
+    ])
+    let provider = try XCTUnwrap(PublicIPInfoClient.Provider.defaultProviders.first { $0.name == "internetdata.io" })
+    let client = PublicIPInfoClient(
+      providers: [provider],
+      session: Self.makeSession(),
+      userAgent: "ClashMax/1.0.0",
+      shuffleProviders: false
+    )
+
+    let info = try await client.fetchPublicIPInfo()
+
+    XCTAssertEqual(info.ipAddress, "8.8.8.8")
+    XCTAssertEqual(info.countryCode, "US")
+    XCTAssertEqual(info.countryName, "United States")
+    XCTAssertEqual(info.asn, "AS15169")
+    XCTAssertEqual(info.organization, "Google LLC")
+    XCTAssertEqual(info.timezone, "America/Los_Angeles")
+    XCTAssertNil(info.city)
+    XCTAssertNil(info.latitude)
+    XCTAssertEqual(info.sourceName, "internetdata.io")
+    XCTAssertEqual(info.sourceHost, "api.internetdata.io")
+    XCTAssertEqual(PublicIPInfoURLProtocol.recordedRequests().last?.url?.absoluteString, "https://api.internetdata.io/myip")
+  }
+
   func testRecordsProviderHostAsSource() async throws {
     PublicIPInfoURLProtocol.configure([
       .init(body: #"{"ip":"203.0.113.1","country_code":"NZ"}"#),

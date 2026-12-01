@@ -130,6 +130,7 @@ extension PublicIPInfoClient.Provider {
     provider("ipwho.is", "https://ipwho.is/"),
     provider("skk cf-geoip", "https://ip.api.skk.moe/cf-geoip"),
     provider("geojs", "https://get.geojs.io/v1/ip/geo.json"),
+    provider("internetdata.io", "https://api.internetdata.io/myip"),
   ]
 
   private static func provider(_ name: String, _ urlString: String) -> PublicIPInfoClient.Provider {
@@ -162,10 +163,12 @@ private enum PublicIPInfoMapper {
       countryCode: firstString([
         string(in: object, keys: ["country_code", "countryCode", "countryCodeAlpha2"]),
         string(in: location, keys: ["country_code", "countryCode"]),
+        // internetdata.io puts the two-letter code in `location.country` and the name in `location.country_name`.
+        string(in: location, keys: ["country"]).flatMap { $0.count == 2 ? $0 : nil },
       ]),
       countryName: firstString([
         string(in: object, keys: ["country", "country_name", "countryName"]),
-        string(in: location, keys: ["country", "country_name"]),
+        string(in: location, keys: ["country_name", "country"]),
       ]),
       region: firstString([
         string(in: object, keys: ["region", "regionName", "state"]),
