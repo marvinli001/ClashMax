@@ -12,7 +12,7 @@ struct RunningDashboardView: View {
   var body: some View {
     let groups = currentNodeCoordinator.snapshot.unfilteredGroups
     let group = DashboardProxySelectionState.resolvedGroup(from: groups, preferredName: selectedProxyGroupName)
-    let node = group.flatMap(DashboardProxySelectionState.currentNode)
+    let node = group.flatMap { DashboardProxySelectionState.currentNode(in: $0, isCoreRunning: appModel.isCoreRunning) }
     let loading = state.usesOperationalLayout && groups.isEmpty
       && (state.isStarting || appModel.runtimeDataLoading || (!currentNodeCoordinator.snapshot.hasResolved && !appModel.visibleProxyGroups.isEmpty))
     let compact = availableWidth < DashboardLayoutMetrics.runningPairColumnsBreakpoint
@@ -144,7 +144,10 @@ private struct HomeHeroCard: View {
       appModel.testDelay(in: group, for: node)
     }
     .sheet(isPresented: $addingSubscription) {
-      AddSubscriptionSheet(onCancel: { addingSubscription = false }, onAdded: { addingSubscription = false })
+      AddSubscriptionSheet(onCancel: { addingSubscription = false }) { _, activated in
+        addingSubscription = false
+        if !activated { appModel.selectedSection = .profiles }
+      }
     }
   }
 
@@ -178,17 +181,19 @@ private struct HomeHeroCard: View {
         }
       }
       Text(message).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-    } else if let group, let node {
+    } else if let group {
       DashboardNodePickerButton(group: group, currentNode: node, hero: true)
       HStack(spacing: 6) {
         groupMenu(group)
-        HomeChip(text: DashboardProxySelectionState.typeLabel(for: node))
-        Button { appModel.testDelay(in: group, for: node) } label: {
-          DashboardDelayBadge(state: node.resolvedDelayState, showsSymbol: true)
+        if let node {
+          HomeChip(text: DashboardProxySelectionState.typeLabel(for: node))
+          Button { appModel.testDelay(in: group, for: node) } label: {
+            DashboardDelayBadge(state: node.resolvedDelayState, showsSymbol: true)
+          }
+          .buttonStyle(.plain)
+          .disabled(!appModel.canControlRuntimeProxies || !node.supportsDelayTesting || node.resolvedDelayState == .testing)
+          .help(nodeDelayTestHelp(node: node))
         }
-        .buttonStyle(.plain)
-        .disabled(!appModel.canControlRuntimeProxies || !node.supportsDelayTesting || node.resolvedDelayState == .testing)
-        .help(nodeDelayTestHelp(node: node))
       }
     } else if isLoading {
       ClashMaxCurrentNodeSkeleton(isCompact: compact)
@@ -210,9 +215,11 @@ private struct HomeHeroCard: View {
 
   private var profileMenu: some View {
     let profiles = appModel.profileStore.profiles
-    let name = appModel.profileStore.activeProfile?.name ?? String(localized: "No Profile")
+    let activatingID = appModel.profileCoordinator.activatingProfileID
+    let displayedID = activatingID ?? appModel.profileCoordinator.confirmedProfileID
+    let name = profiles.first { $0.id == displayedID }?.name ?? String(localized: "Select Profile")
     return PopUpSelectionButton(
-      selection: appModel.profileStore.activeProfileID,
+      selection: appModel.profileCoordinator.confirmedProfileID,
       items: { profiles.map { PopUpSelectionItem(value: $0.id, title: $0.name) } },
       onSelect: { id in
         if let profile = profiles.first(where: { $0.id == id }) { appModel.selectProfile(profile) }
@@ -220,7 +227,11 @@ private struct HomeHeroCard: View {
     ) {
       HStack(spacing: 5) {
         Text(name).lineLimit(1).truncationMode(.middle)
-        Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold))
+        if activatingID != nil {
+          ProgressView().controlSize(.mini)
+        } else {
+          Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold))
+        }
       }
       .font(.callout).foregroundStyle(.secondary).contentShape(Rectangle())
       .frame(maxWidth: 360, alignment: .leading)
@@ -229,7 +240,7 @@ private struct HomeHeroCard: View {
     .disabled(state.isStarting)
     .help(name)
     .accessibilityLabel("Profile")
-    .accessibilityValue(name)
+    .accessibilityValue(activatingID == nil ? name : "\(name), \(String(localized: "Applying"))")
   }
 
   private var runtimeMenu: some View {
@@ -803,16 +814,9 @@ enum DashboardProxySelectionState {
     return groups.first
   }
 
-  static func currentNode(in group: ProxyGroup) -> ProxyNode? {
-    // A configured selection must resolve to that exact node. If the named node is absent (e.g. a
-    // provider-backed member that has not been expanded yet, or a profile/provider mismatch) do NOT
-    // fall back to the first selectable node — that is what surfaced DIRECT as the dashboard's
-    // current node while the selector group actually pointed at a Korea node (issue #14). Only an
-    // unset selection falls back to the first selectable node.
-    if let selected = group.selected, !selected.isEmpty {
-      return group.nodes.first(where: { $0.name == selected })
-    }
-    return group.nodes.first(where: \.isSelectable)
+  static func currentNode(in group: ProxyGroup, isCoreRunning: Bool = false) -> ProxyNode? {
+    guard let selected = group.displayedSelectionName(isCoreRunning: isCoreRunning) else { return nil }
+    return group.nodes.first(where: { $0.name == selected })
   }
 
   /// `true` when the group has a named selection that is not present among its (resolved) nodes.
@@ -866,15 +870,16 @@ enum DashboardProxySelectionState {
 private struct DashboardNodePickerButton: View {
   @Environment(AppModel.self) private var appModel
   let group: ProxyGroup
-  let currentNode: ProxyNode
+  let currentNode: ProxyNode?
   var hero = false
   @State private var isPresented = false
   @State private var hovered = false
 
   var body: some View {
+    let label = currentNode?.name ?? String(localized: "Select")
     Button { isPresented.toggle() } label: {
       HStack(spacing: 4) {
-        Text(currentNode.name)
+        Text(label)
           .font(hero ? .system(size: 24, weight: .semibold) : .callout)
           .foregroundStyle(hero ? .primary : .secondary)
           .lineLimit(1).minimumScaleFactor(hero ? 0.75 : 1).truncationMode(.middle)
@@ -891,13 +896,13 @@ private struct DashboardNodePickerButton: View {
     .background { if hovered { RoundedRectangle(cornerRadius: 5).fill(.tileSurface) } }
     .onHover { hovered = $0 }
     .disabled(!group.allowsManualProxySelection || appModel.proxySelectionInFlightGroups.contains(group.id))
-    .help(currentNode.name)
-    .accessibilityLabel("Choose a node").accessibilityValue(currentNode.name)
+    .help(label)
+    .accessibilityLabel("Choose a node").accessibilityValue(label)
     .popover(isPresented: $isPresented, arrowEdge: .bottom) {
       // Only the open popover builds searchable rows, including for groups with thousands of nodes.
       if isPresented {
         DashboardNodePickerPopover(
-          group: group, currentNodeName: currentNode.name,
+          group: group, currentNodeName: currentNode?.name,
           canSelect: appModel.canControlRuntimeProxies || appModel.canSelectProxyOffline,
           onSelect: { node in
             isPresented = false
@@ -926,7 +931,7 @@ enum DashboardNodePickerFilter {
 
 private struct DashboardNodePickerPopover: View {
   let group: ProxyGroup
-  let currentNodeName: String
+  let currentNodeName: String?
   let canSelect: Bool
   let onSelect: (ProxyNode) -> Void
   let onOpenInProxies: () -> Void
@@ -1357,6 +1362,7 @@ private struct StatusAttentionItem: Identifiable {
     case openHelperSettings
     case repairTunDNS
     case repairTunRouting
+    case refreshTunDiagnostics
     case disableResidualSystemProxy
     case showSection(StatusDetailSection)
     case openAuditReport(Profile.ID)
@@ -1367,6 +1373,7 @@ private struct StatusAttentionItem: Identifiable {
       case .openHelperSettings: String(localized: "Open System Settings")
       case .repairTunDNS: String(localized: "Repair DNS")
       case .repairTunRouting: String(localized: "Repair Routing")
+      case .refreshTunDiagnostics: String(localized: "Refresh TUN Diagnostics")
       case .disableResidualSystemProxy: String(localized: "Disable System Proxy")
       case .showSection: String(localized: "Show Details")
       case .openAuditReport: String(localized: "Open Audit Report")
@@ -1550,6 +1557,8 @@ struct StatusView: View {
       appModel.repairTunDNS()
     case .repairTunRouting:
       appModel.repairTunRouting()
+    case .refreshTunDiagnostics:
+      appModel.refreshTunDiagnostics()
     case .disableResidualSystemProxy:
       appModel.disableResidualSystemProxy()
     case let .showSection(section):
@@ -1647,11 +1656,13 @@ struct StatusView: View {
         actions.append(.repairTunDNS)
       } else if issue.suggestedRepair == .routing, appModel.canRepairTunRouting {
         actions.append(.repairTunRouting)
+      } else if issue.id == "external-tcp" || issue.id == "external-udp" {
+        actions.append(.refreshTunDiagnostics)
       }
       actions.append(.showSection(.tun))
       items.append(StatusAttentionItem(
         id: "tun-\(issue.id)",
-        title: issue.title,
+        title: localizedRuntimeText(issue.title),
         message: issue.detail ?? issue.message,
         isError: issue.status == .fail,
         actions: actions
@@ -2070,7 +2081,7 @@ private struct StatusTunDiagnosticCheckRow: View {
       }
     } label: {
       Label {
-        Text(check.title)
+        Text(localizedRuntimeText(check.title))
       } icon: {
         Image(systemName: symbolName)
           .foregroundStyle(tint)
@@ -2196,7 +2207,7 @@ private struct DashboardProxyGroupRow: View {
   let tracked: Bool
 
   var body: some View {
-    let node = DashboardProxySelectionState.currentNode(in: group)
+    let node = DashboardProxySelectionState.currentNode(in: group, isCoreRunning: appModel.isCoreRunning)
     HStack(spacing: 6) {
       Text(group.name).font(.callout.weight(.medium))
         .lineLimit(1).truncationMode(.middle).help(group.name)

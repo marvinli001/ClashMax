@@ -67,22 +67,22 @@ final class ProxyPreviewStore {
   }
 
   func loadSelections(for profileID: Profile.ID?) {
-    guard let profileID else {
-      previewSelections = [:]
-      return
-    }
-    let store = defaults.dictionary(forKey: Self.previewSelectionsDefaultsKey) as? [String: [String: String]] ?? [:]
-    previewSelections = store[profileID.uuidString] ?? [:]
+    previewSelections = storedSelections(for: profileID)
+  }
+
+  func storedSelections(for profileID: Profile.ID?) -> [String: String] {
+    guard let profileID else { return [:] }
+    return backupSelections()[profileID.uuidString] ?? [:]
   }
 
   func saveSelections(for profileID: Profile.ID?) {
+    storeSelections(previewSelections, for: profileID)
+  }
+
+  func storeSelections(_ selections: [String: String], for profileID: Profile.ID?) {
     guard let profileID else { return }
-    var store = defaults.dictionary(forKey: Self.previewSelectionsDefaultsKey) as? [String: [String: String]] ?? [:]
-    if previewSelections.isEmpty {
-      store.removeValue(forKey: profileID.uuidString)
-    } else {
-      store[profileID.uuidString] = previewSelections
-    }
+    var store = backupSelections()
+    store[profileID.uuidString] = selections.isEmpty ? nil : selections
     defaults.set(store, forKey: Self.previewSelectionsDefaultsKey)
   }
 
@@ -126,7 +126,7 @@ final class ProxyPreviewStore {
     guard !previewSelections.isEmpty else { return groups }
     return groups.map { group in
       var group = group
-      if let chosen = previewSelections[group.name],
+      if group.allowsManualProxySelection, let chosen = previewSelections[group.name],
          group.nodes.contains(where: { $0.name == chosen })
       {
         group.selected = chosen

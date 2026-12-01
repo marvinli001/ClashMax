@@ -117,8 +117,9 @@ struct MenuBarView: View {
         }
 
         MenuBarControlRow(title: String(localized: "Profile"), systemImage: "rectangle.stack") {
+          let activatingID = appModel.profileCoordinator.activatingProfileID
           MenuBarPopUpSelection(
-            selection: appModel.profileStore.activeProfileID,
+            selection: appModel.profileCoordinator.confirmedProfileID,
             items: {
               appModel.profileStore.profiles.map {
                 PopUpSelectionItem(value: $0.id, title: $0.name, systemImage: $0.menuBarSymbolName)
@@ -130,7 +131,15 @@ struct MenuBarView: View {
               }
             }
           ) {
-            Label(activeProfileName, systemImage: activeProfileSymbolName)
+            if let activatingID, let profile = appModel.profileStore.profiles.first(where: { $0.id == activatingID }) {
+              HStack(spacing: 4) {
+                ProgressView().controlSize(.mini)
+                Text(profile.name)
+              }
+              .accessibilityValue(String(localized: "Applying"))
+            } else {
+              Label(activeProfileName, systemImage: activeProfileSymbolName)
+            }
           }
           .disabled(appModel.profileStore.profiles.isEmpty)
         }
@@ -191,7 +200,10 @@ struct MenuBarView: View {
   }
 
   private var activeProfileName: String {
-    appModel.profileStore.activeProfile?.name ?? String(localized: "No Profile")
+    if appModel.profileCoordinator.confirmedProfileID != nil, let profile = appModel.profileStore.activeProfile {
+      return profile.name
+    }
+    return appModel.profileStore.profiles.isEmpty ? String(localized: "No Profile") : String(localized: "Select Profile")
   }
 
   private var activeProfileSymbolName: String {
@@ -493,17 +505,8 @@ enum MenuBarNodeSelection {
     }
   }
 
-  /// Name shown as the group's current selection in its menu-bar row. Mirrors the
-  /// dashboard's issue-#14 resolution: a configured selection wins, otherwise the
-  /// first selectable node, otherwise a neutral "Select" placeholder.
-  static func currentSelectionLabel(for group: ProxyGroup) -> String {
-    if let selected = group.selected, !selected.isEmpty {
-      return selected
-    }
-    if let first = group.nodes.first(where: \.isSelectable) {
-      return first.name
-    }
-    return String(localized: "Select")
+  static func currentSelectionLabel(for group: ProxyGroup, isCoreRunning: Bool = false) -> String {
+    group.displayedSelectionName(isCoreRunning: isCoreRunning) ?? String(localized: "Select")
   }
 
   /// Title for a node row inside a group menu: the node name plus its delay,
@@ -538,15 +541,11 @@ private struct MenuBarGroupSelectionRow: View {
         },
         onSelect: { name in
           guard let node = group.nodes.first(where: { $0.name == name && $0.isSelectable }) else { return }
-          appModel.selectProxy(
-            group: group,
-            node: node,
-            closeOldConnections: appModel.proxyPageSettings.closesOldConnectionsAfterSwitch
-          )
+          appModel.selectProxy(group: group, node: node)
         }
       ) {
         MenuBarGroupSelectionLabel(
-          selectedNode: MenuBarNodeSelection.currentSelectionLabel(for: group)
+          selectedNode: MenuBarNodeSelection.currentSelectionLabel(for: group, isCoreRunning: appModel.isCoreRunning)
         )
       }
       .disabled(!appModel.canSelectProxyNodesFromMenuBar || group.nodes.filter(\.isSelectable).isEmpty)
@@ -567,7 +566,7 @@ private struct MenuBarMoreGroupsRow: View {
           Menu {
             MenuBarGroupNodeButtons(group: group)
           } label: {
-            Text(verbatim: "\(group.name) · \(MenuBarNodeSelection.currentSelectionLabel(for: group))")
+            Text(verbatim: "\(group.name) · \(MenuBarNodeSelection.currentSelectionLabel(for: group, isCoreRunning: appModel.isCoreRunning))")
           }
           .disabled(!appModel.canSelectProxyNodesFromMenuBar)
         }
@@ -585,11 +584,7 @@ private struct MenuBarGroupNodeButtons: View {
   var body: some View {
     ForEach(group.nodes.filter(\.isSelectable)) { node in
       Button {
-        appModel.selectProxy(
-          group: group,
-          node: node,
-          closeOldConnections: appModel.proxyPageSettings.closesOldConnectionsAfterSwitch
-        )
+        appModel.selectProxy(group: group, node: node)
       } label: {
         Label(
           MenuBarNodeSelection.nodeMenuTitle(for: node),

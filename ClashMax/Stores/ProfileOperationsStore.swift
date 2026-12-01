@@ -1,6 +1,10 @@
 import AppKit
 import Foundation
 
+enum ProfileActivationMode {
+  case running, preview, stopped
+}
+
 @MainActor
 @Observable
 final class ProfileCoordinator {
@@ -12,6 +16,14 @@ final class ProfileCoordinator {
   /// rollback would reach the user as a bare error and their edit would look like it vanished
   /// (issue #15).
   private(set) var didRollBackLastProviderOptions = false
+
+  private(set) var activatingProfileID: Profile.ID?
+  @ObservationIgnored private var profileChangeTail: Task<Void, Never>?
+  private var needsConfirmedStop = false
+  @ObservationIgnored private var previousConfirmedProfile: Profile?
+  var confirmedProfileID: Profile.ID? {
+    activatingProfileID == nil && !needsConfirmedStop ? profileStore.activeProfileID : nil
+  }
 
   private let profileStore: ProfileStore
   private let proxyPreview: ProxyPreviewStore
@@ -37,10 +49,7 @@ final class ProfileCoordinator {
     appendAppLog: @escaping (String, String) -> Void,
     notifySubscriptionUpdateFailure: @escaping (String, String) -> Void,
     clearRuntimeProxyGroups: @escaping () -> Void,
-    shouldSyncRuntimeAfterProfileChange: @escaping () -> Bool,
-    auditAfterUpdate: @escaping (Profile.ID, Bool) async -> Void = { _, _ in },
-    restartRuntime: @escaping () -> Void,
-    stopRuntime: @escaping () -> Void
+    auditAfterUpdate: @escaping (Profile.ID, Bool) async -> Void = { _, _ in }
   ) {
     hooks = ProfileCoordinatorHooks(
       automaticSubscriptionUpdatesEnabled: automaticSubscriptionUpdatesEnabled,
@@ -51,19 +60,60 @@ final class ProfileCoordinator {
       appendAppLog: appendAppLog,
       notifySubscriptionUpdateFailure: notifySubscriptionUpdateFailure,
       clearRuntimeProxyGroups: clearRuntimeProxyGroups,
-      shouldSyncRuntimeAfterProfileChange: shouldSyncRuntimeAfterProfileChange,
-      auditAfterUpdate: auditAfterUpdate,
-      restartRuntime: restartRuntime,
-      stopRuntime: stopRuntime
+      auditAfterUpdate: auditAfterUpdate
     )
+  }
+
+  func configureRuntimeHooks(
+    prepareProfileActivation: @escaping () async throws -> ProfileActivationMode,
+    startProfileRuntime: @escaping (ProfileActivationMode) async throws -> Void
+  ) {
+    hooks.prepareProfileActivation = prepareProfileActivation
+    hooks.startProfileRuntime = startProfileRuntime
+  }
+
+  // Keep the save, runtime transition and any recovery in request order across suspension points.
+  private func enqueueProfileChange<T: Sendable>(_ operation: @escaping @MainActor () async throws -> T) async throws -> T {
+    let previous = profileChangeTail
+    let task = Task { @MainActor in
+      await previous?.value
+      return try await operation()
+    }
+    profileChangeTail = Task { _ = await task.result }
+    return try await task.value
+  }
+
+  func confirmSelectionIfIdle() {
+    guard activatingProfileID == nil else { return }
+    needsConfirmedStop = false
+    previousConfirmedProfile = nil
+  }
+
+  func waitForProfileChanges() async {
+    await profileChangeTail?.value
+  }
+
+  func importProfile(_ save: @escaping @MainActor () async throws -> Profile) async throws -> Profile {
+    try await enqueueProfileChange {
+      let profile = try await save()
+      do {
+        _ = try await self.activate(profile)
+        return profile
+      } catch {
+        throw AppError.profileActivationFailed(String(
+          format: String(localized: "Saved %@. Select it in Profiles to retry activation. %@"),
+          profile.name, UserFacingError.message(for: error)
+        ))
+      }
+    }
   }
 
   @discardableResult
   func importLocalProfile(from url: URL) async throws -> Profile {
-    let profile = try await profileStore.importLocalConfig(from: url)
+    let profile = try await importProfile {
+      try await self.profileStore.importLocalConfig(from: url, activate: false)
+    }
     message = "Imported profile \(profile.name)."
-    await refreshPreviewAndWait()
-    loadSelectionsForActiveProfile()
     return profile
   }
 
@@ -77,28 +127,32 @@ final class ProfileCoordinator {
     upstreamEndpointID: UUID? = nil,
     session: URLSession = .shared,
     fetchOptions: SubscriptionFetchOptions = SubscriptionFetchOptions(),
-    preflightValidator: any SubscriptionProfilePreflightValidating = NoopSubscriptionProfilePreflightValidator()
+    preflightValidator: any SubscriptionProfilePreflightValidating = NoopSubscriptionProfilePreflightValidator(),
+    onImported: ((Profile) -> Void)? = nil
   ) async throws -> Profile? {
     guard !isAddingSubscription else { return nil }
     isAddingSubscription = true
     message = nil
     defer { isAddingSubscription = false }
 
-    let profile = try await profileStore.addSubscription(
-      name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-      url: url,
-      displayNameHint: displayNameHint,
-      providerOptions: providerOptions,
-      updatePolicy: updatePolicy,
-      upstreamEndpointID: upstreamEndpointID,
-      session: session,
-      fetchOptions: fetchOptions,
-      preflightValidator: preflightValidator
-    )
+    let profile = try await importProfile {
+      let profile = try await self.profileStore.addSubscription(
+        name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+        url: url,
+        displayNameHint: displayNameHint,
+        providerOptions: providerOptions,
+        updatePolicy: updatePolicy,
+        upstreamEndpointID: upstreamEndpointID,
+        session: session,
+        fetchOptions: fetchOptions,
+        preflightValidator: preflightValidator,
+        activate: false
+      )
+      onImported?(profile)
+      self.rescheduleSubscriptionAutoUpdates()
+      return profile
+    }
     message = "Added subscription \(profile.name)."
-    await refreshPreviewAndWait()
-    loadSelectionsForActiveProfile()
-    rescheduleSubscriptionAutoUpdates()
     return profile
   }
 
@@ -280,49 +334,106 @@ final class ProfileCoordinator {
   }
 
   func deleteActiveProfile() async throws {
-    let deletedID = profileStore.activeProfileID
-    guard let profile = profileStore.activeProfile else { return }
-    try await deleteProfile(profile, deletedSelectionID: deletedID)
+    try await enqueueProfileChange {
+      if let profile = self.profileStore.activeProfile {
+        try await self.performDelete(profile)
+      }
+    }
   }
 
   func deleteProfile(_ profile: Profile) async throws {
-    try await deleteProfile(profile, deletedSelectionID: profile.id)
+    try await enqueueProfileChange { try await self.performDelete(profile) }
   }
 
-  private func deleteProfile(_ profile: Profile, deletedSelectionID: Profile.ID?) async throws {
-    let isDeletingActiveProfile = profileStore.activeProfileID == profile.id
-    let shouldSyncRuntime = isDeletingActiveProfile && hooks.shouldSyncRuntimeAfterProfileChange()
-    try await profileStore.delete(profile)
+  private func performDelete(_ profile: Profile) async throws {
+    if profileStore.activeProfileID == profile.id {
+      let replacement = profileStore.profiles.first { $0.id != profile.id }
+      _ = try await activate(replacement, deleting: profile)
+    } else {
+      try await profileStore.delete(profile)
+    }
     message = "Deleted profile \(profile.name)."
-    proxyPreview.previewSelections = [:]
-    proxyPreview.saveSelections(for: deletedSelectionID)
-    if shouldSyncRuntime {
-      hooks.clearRuntimeProxyGroups()
-    }
-    await refreshPreviewAndWait()
+    proxyPreview.storeSelections([:], for: profile.id)
     loadSelectionsForActiveProfile()
-    if shouldSyncRuntime {
-      if profileStore.activeProfile != nil {
-        hooks.restartRuntime()
-      } else {
-        hooks.stopRuntime()
-      }
-    }
     rescheduleSubscriptionAutoUpdates()
   }
 
-  func selectProfile(_ profile: Profile) async throws -> Bool {
-    let isChangingProfile = profileStore.activeProfileID != profile.id
-    guard isChangingProfile else { return false }
-    let shouldRestart = hooks.shouldSyncRuntimeAfterProfileChange()
+  func selectProfile(_ profile: Profile) async throws -> ProfileActivationResult {
+    try await enqueueProfileChange { try await self.activate(profile) }
+  }
+
+  private func activate(_ target: Profile?, deleting removedProfile: Profile? = nil) async throws -> ProfileActivationResult {
+    if let target, !profileStore.profiles.contains(where: { $0.id == target.id }) {
+      throw ProfileStoreError.profileNotFound
+    }
+    let previous = needsConfirmedStop ? previousConfirmedProfile : profileStore.activeProfile
+    guard profileStore.activeProfileID != target?.id || needsConfirmedStop else { return .alreadyActive }
+
+    activatingProfileID = target?.id ?? profileStore.activeProfileID
+    defer { activatingProfileID = nil }
+    let mode = try await hooks.prepareProfileActivation()
+    needsConfirmedStop = false
+    previousConfirmedProfile = nil
+    do {
+      try await applySelection(target)
+      if target != nil {
+        try await hooks.startProfileRuntime(mode)
+      }
+      if let removedProfile {
+        do {
+          try await profileStore.delete(removedProfile)
+        } catch {
+          if target != nil { _ = try await hooks.prepareProfileActivation() }
+          throw error
+        }
+      }
+    } catch {
+      // The target might still own the process. Keep its selection until a later stop confirms cleanup.
+      if case AppError.coreStopFailed = error {
+        needsConfirmedStop = true
+        previousConfirmedProfile = previous
+        throw error
+      }
+      let failure = UserFacingError.message(for: error)
+      do {
+        try await applySelection(previous)
+        if previous != nil, !(error is CancellationError), mode != .stopped {
+          try await hooks.startProfileRuntime(mode)
+        }
+      } catch let recoveryError {
+        if case AppError.coreStopFailed = recoveryError {
+          needsConfirmedStop = true
+          previousConfirmedProfile = previous
+        }
+        let summary: String
+        if needsConfirmedStop {
+          summary = String(localized: "Could not confirm that the runtime stopped.")
+        } else {
+          summary = String(localized: "The runtime is stopped.")
+        }
+        if profileStore.activeProfileID != previous?.id {
+          needsConfirmedStop = true
+          previousConfirmedProfile = previous
+        }
+        throw AppError.profileActivationFailed(String(
+          format: String(localized: "%@ Previous profile recovery failed. %@ %@"),
+          failure, UserFacingError.message(for: recoveryError), summary
+        ))
+      }
+      if error is CancellationError || mode == .stopped || previous == nil { throw error }
+      let restored = mode == .running
+        ? String(localized: "The previous profile is running again.")
+        : String(localized: "The previous profile preview is running again.")
+      throw AppError.profileActivationFailed("\(restored) \(failure)")
+    }
+    return mode == .running ? .restarted : .selected
+  }
+
+  private func applySelection(_ profile: Profile?) async throws {
     try await profileStore.select(profile)
     hooks.clearRuntimeProxyGroups()
-    await refreshPreviewAndWait()
     loadSelectionsForActiveProfile()
-    if shouldRestart {
-      hooks.restartRuntime()
-    }
-    return true
+    await refreshPreviewAndWait()
   }
 
   func clearMessage() {
@@ -353,10 +464,6 @@ final class ProfileCoordinator {
 
   func loadSelectionsForActiveProfile() {
     proxyPreview.loadSelections(for: profileStore.activeProfileID)
-  }
-
-  func saveCurrentSelections(forProfileID overrideID: Profile.ID? = nil) {
-    proxyPreview.saveSelections(for: overrideID ?? profileStore.activeProfileID)
   }
 
   func rescheduleSubscriptionAutoUpdates(now: Date = Date()) {
@@ -569,10 +676,9 @@ private struct ProfileCoordinatorHooks {
   var appendAppLog: (String, String) -> Void = { _, _ in }
   var notifySubscriptionUpdateFailure: (String, String) -> Void = { _, _ in }
   var clearRuntimeProxyGroups: () -> Void = {}
-  var shouldSyncRuntimeAfterProfileChange: () -> Bool = { false }
   var auditAfterUpdate: (Profile.ID, Bool) async -> Void = { _, _ in }
-  var restartRuntime: () -> Void = {}
-  var stopRuntime: () -> Void = {}
+  var prepareProfileActivation: () async throws -> ProfileActivationMode = { .stopped }
+  var startProfileRuntime: (ProfileActivationMode) async throws -> Void = { _ in }
 }
 
 @MainActor

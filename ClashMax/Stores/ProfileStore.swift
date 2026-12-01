@@ -2,6 +2,7 @@ import Foundation
 import Yams
 
 enum ProfileStoreError: Error, Equatable {
+  case profileNotFound
   case manualProfileAlreadyExists(UUID)
   case manualProfileCannotUseOwnEndpoint(UUID)
   case unresolvedUpstreamEndpoint(UUID)
@@ -10,6 +11,8 @@ enum ProfileStoreError: Error, Equatable {
 extension ProfileStoreError: LocalizedError {
   var errorDescription: String? {
     switch self {
+    case .profileNotFound:
+      return String(localized: "That profile no longer exists in ClashMax.")
     case let .manualProfileAlreadyExists(endpointID):
       return "A manual profile already uses proxy endpoint \(endpointID.uuidString)."
     case let .manualProfileCannotUseOwnEndpoint(endpointID):
@@ -245,7 +248,13 @@ final class ProfileStore {
     }
   }
 
-  private(set) var activeProfileID: Profile.ID?
+  @ObservationIgnored var onActiveProfileChange: ((Profile.ID?) -> Void)?
+  private(set) var activeProfileID: Profile.ID? {
+    didSet {
+      if oldValue != activeProfileID { onActiveProfileChange?(activeProfileID) }
+    }
+  }
+
   private(set) var subscriptionURLCache: [Profile.ID: String] = [:]
 
   private let paths: RuntimePaths
@@ -283,7 +292,8 @@ final class ProfileStore {
   @discardableResult
   func addManualProxyProfile(
     name: String = "",
-    endpointID: UUID
+    endpointID: UUID,
+    activate: Bool = true
   ) async throws -> Profile {
     await waitForManifestLoad()
     return try await withMutationLock {
@@ -307,15 +317,12 @@ final class ProfileStore {
         source: .manualProxy(endpointID: endpointID),
         originalConfigPath: destination.path
       )
-      let nextProfiles = profiles + [profile]
       do {
-        try await saveManifest(profiles: nextProfiles, activeProfileID: profile.id)
+        try await appendProfile(profile, activate: activate)
       } catch {
         try? await diskIO.removeProfileConfig(atPath: destination.path)
         throw error
       }
-      profiles = nextProfiles
-      activeProfileID = profile.id
       return profile
     }
   }
@@ -374,7 +381,7 @@ final class ProfileStore {
   }
 
   @discardableResult
-  func importLocalConfig(from sourceURL: URL) async throws -> Profile {
+  func importLocalConfig(from sourceURL: URL, activate: Bool = true) async throws -> Profile {
     await waitForManifestLoad()
     return try await withMutationLock {
       let id = UUID()
@@ -388,15 +395,12 @@ final class ProfileStore {
         source: .localFile(originalPath: sourceURL.path),
         originalConfigPath: destination.path
       )
-      let nextProfiles = profiles + [profile]
       do {
-        try await saveManifest(profiles: nextProfiles, activeProfileID: profile.id)
+        try await appendProfile(profile, activate: activate)
       } catch {
         try? await diskIO.removeProfileConfig(atPath: destination.path)
         throw error
       }
-      profiles = nextProfiles
-      activeProfileID = profile.id
       return profile
     }
   }
@@ -411,7 +415,8 @@ final class ProfileStore {
     upstreamEndpointID: UUID? = nil,
     session: URLSession = .shared,
     fetchOptions: SubscriptionFetchOptions = SubscriptionFetchOptions(),
-    preflightValidator: any SubscriptionProfilePreflightValidating = NoopSubscriptionProfilePreflightValidator()
+    preflightValidator: any SubscriptionProfilePreflightValidating = NoopSubscriptionProfilePreflightValidator(),
+    activate: Bool = true
   ) async throws -> Profile {
     await waitForManifestLoad()
     return try await withMutationLock {
@@ -482,17 +487,14 @@ final class ProfileStore {
         await deleteProviderOptionSecrets(for: profile)
         throw error
       }
-      let nextProfiles = profiles + [profile]
       do {
-        try await saveManifest(profiles: nextProfiles, activeProfileID: profile.id)
+        try await appendProfile(profile, activate: activate)
       } catch {
         try? await diskIO.removeProfileConfig(atPath: destination.path)
         try? await secretIO.delete(account: Self.subscriptionAccount(for: id))
         await deleteProviderOptionSecrets(for: profile)
         throw error
       }
-      profiles = nextProfiles
-      activeProfileID = profile.id
       subscriptionURLCache[id] = resolution.url.absoluteString
       return profile
     }
@@ -985,13 +987,15 @@ final class ProfileStore {
     }
   }
 
-  func select(_ profile: Profile) async throws {
+  func select(_ profile: Profile?) async throws {
     await waitForManifestLoad()
     try await withMutationLock {
-      guard activeProfileID != profile.id else { return }
-      guard profiles.contains(where: { $0.id == profile.id }) else { return }
-      try await saveManifest(profiles: profiles, activeProfileID: profile.id)
-      activeProfileID = profile.id
+      if let profile, !profiles.contains(where: { $0.id == profile.id }) {
+        throw ProfileStoreError.profileNotFound
+      }
+      guard activeProfileID != profile?.id else { return }
+      try await saveManifest(profiles: profiles, activeProfileID: profile?.id)
+      activeProfileID = profile?.id
     }
   }
 
@@ -1622,6 +1626,13 @@ final class ProfileStore {
       ProfileManifest(profiles: profiles, activeProfileID: activeProfileID),
       to: paths.manifestURL
     )
+  }
+
+  private func appendProfile(_ profile: Profile, activate: Bool) async throws {
+    let nextProfiles = profiles + [profile]
+    try await saveManifest(profiles: nextProfiles, activeProfileID: activate ? profile.id : activeProfileID)
+    profiles = nextProfiles
+    if activate { activeProfileID = profile.id }
   }
 
   private func withMutationLock<T>(_ operation: () async throws -> T) async throws -> T {

@@ -44,6 +44,7 @@ final class TunRuntimeInspectorTests: XCTestCase {
     XCTAssertEqual(snapshot.check(id: "external-tcp")?.status, .pass)
     XCTAssertEqual(snapshot.check(id: "external-udp")?.status, .pass)
     XCTAssertEqual(snapshot.overallStatus, .pass)
+    XCTAssertFalse(runner.commands.contains { $0.contains("cp.cloudflare.com") })
   }
 
   func testInspectorWarnsAndFailsWhenDataPlaneEvidenceIsMissing() async {
@@ -154,32 +155,33 @@ final class TunRuntimeInspectorTests: XCTestCase {
 
     XCTAssertEqual(snapshot.check(id: "external-tcp")?.status, .skipped)
     XCTAssertEqual(snapshot.check(id: "external-udp")?.status, .skipped)
-    XCTAssertFalse(runner.commands.contains { $0.contains("https://www.gstatic.com/generate_204") })
+    XCTAssertFalse(runner.commands.contains { $0.contains("generate_204") })
     XCTAssertFalse(runner.commands.contains { $0.contains("@1.1.1.1") })
   }
 
   func testExternalTCPReportsHTTPStatusInsteadOfCommandFailure() async {
-    for status in [503, 504] {
-      let runner = RecordingCommandRunner(outputs: [
-        "/usr/bin/curl -fsS --max-time 2 -H Authorization: Bearer secret http://127.0.0.1:9097/version": #"{"version":"v1.19.24"}"#,
-        "/sbin/ifconfig": "utun1024: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500\n",
-        "/sbin/route -n get 1.1.1.1": "route to: 1.1.1.1\ninterface: utun1024\n",
-        "/usr/bin/dig +time=2 +tries=1 +short clashmax-dns-hijack-probe.invalid A": "198.18.0.42\n",
-        "/usr/bin/curl -sS -o /dev/null -w %{http_code} --max-time 5 https://www.gstatic.com/generate_204": "\(status)",
-        "/usr/bin/dig @1.1.1.1 +time=2 +tries=1 +short example.com A": "93.184.216.34\n",
-      ])
-      let inspector = TunRuntimeInspector(commandRunner: runner)
+    let runner = splitRouteRunner(routeInterface: "utun1024", externalTCPOutput: "503", fallbackTCPOutput: "504")
+    let snapshot = await TunRuntimeInspector(commandRunner: runner).inspect(configuration())
 
-      let snapshot = await inspector.inspect(configuration(routeExcludes: []))
+    XCTAssertEqual(snapshot.check(id: "external-tcp")?.status, .fail)
+    XCTAssertEqual(snapshot.check(id: "external-tcp")?.message, "www.gstatic.com → HTTP 503\ncp.cloudflare.com → HTTP 504")
+    XCTAssertEqual(snapshot.check(id: "external-udp")?.status, .pass)
+    XCTAssertEqual(snapshot.check(id: "controller")?.status, .pass)
+    XCTAssertEqual(snapshot.check(id: "default-route")?.status, .pass)
+    XCTAssertEqual(snapshot.check(id: "dns-hijack")?.status, .pass)
+  }
 
-      XCTAssertEqual(snapshot.check(id: "external-tcp")?.status, .fail)
-      XCTAssertEqual(snapshot.check(id: "external-tcp")?.message, "External TCP probe returned HTTP \(status).")
-      XCTAssertEqual(snapshot.check(id: "external-udp")?.status, .pass)
-      XCTAssertEqual(snapshot.check(id: "controller")?.status, .pass)
-      XCTAssertEqual(snapshot.check(id: "default-route")?.status, .pass)
-      XCTAssertEqual(snapshot.check(id: "dns-hijack")?.status, .pass)
-      XCTAssertTrue(runner.commands.contains("/usr/bin/curl -sS -o /dev/null -w %{http_code} --max-time 5 https://www.gstatic.com/generate_204"))
-    }
+  func testExternalTCPFallbackKeepsTLSFailureAndConfirmsSplitRoute() async {
+    let runner = PrimaryTLSFailureRunner(otherCommands: splitRouteRunner(routeInterface: "en0"))
+    let snapshot = await TunRuntimeInspector(commandRunner: runner).inspect(configuration())
+
+    let tcp = snapshot.check(id: "external-tcp")
+    XCTAssertEqual(tcp?.status, .pass)
+    XCTAssertTrue(tcp?.message.contains("www.gstatic.com → curl: (35)") == true)
+    XCTAssertTrue(tcp?.message.contains("cp.cloudflare.com → HTTP 204") == true)
+    XCTAssertFalse(tcp?.message.contains("sample-credential") == true)
+    XCTAssertEqual(snapshot.check(id: "default-route")?.status, .info)
+    XCTAssertNil(snapshot.primaryIssue)
   }
 
   func testControllerProbeUsesBearerAuthAndFailsWhenControllerResponseIsMissing() async {
@@ -395,6 +397,7 @@ final class TunRuntimeInspectorTests: XCTestCase {
   private func splitRouteRunner(
     routeInterface: String,
     externalTCPOutput: String = "204",
+    fallbackTCPOutput: String = "204",
     externalUDPOutput: String = "93.184.216.34\n"
   ) -> RecordingCommandRunner {
     RecordingCommandRunner(outputs: [
@@ -403,6 +406,7 @@ final class TunRuntimeInspectorTests: XCTestCase {
       "/sbin/route -n get 1.1.1.1": "route to: 1.1.1.1\ninterface: \(routeInterface)\n",
       "/usr/bin/dig +time=2 +tries=1 +short clashmax-dns-hijack-probe.invalid A": "198.18.0.42\n",
       "/usr/bin/curl -sS -o /dev/null -w %{http_code} --max-time 5 https://www.gstatic.com/generate_204": externalTCPOutput,
+      "/usr/bin/curl -sS -o /dev/null -w %{http_code} --max-time 5 https://cp.cloudflare.com/generate_204": fallbackTCPOutput,
       "/usr/bin/dig @1.1.1.1 +time=2 +tries=1 +short example.com A": externalUDPOutput,
     ])
   }
@@ -437,5 +441,19 @@ final class TunRuntimeInspectorTests: XCTestCase {
       servedLocalProxyPorts: servedLocalProxyPorts,
       includeExternal: includeExternal
     )
+  }
+}
+
+private struct PrimaryTLSFailureRunner: CommandRunning {
+  let otherCommands: RecordingCommandRunner
+
+  func run(_ executable: String, _ arguments: [String]) async throws -> String {
+    if arguments.last == AppConstants.defaultDelayTestURL.absoluteString {
+      throw NSError(
+        domain: "ClashMax.CommandRunner", code: 35,
+        userInfo: [NSLocalizedDescriptionKey: "curl: (35) SSL_ERROR_SYSCALL\nAuthorization: Bearer sample-credential"]
+      )
+    }
+    return try await otherCommands.run(executable, arguments)
   }
 }

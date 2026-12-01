@@ -1,6 +1,7 @@
 import Foundation
 
 struct RuntimeConfigMaterializationRequest: Sendable {
+  var profileID: Profile.ID?
   var profileName: String
   var sourcePath: String
   var runtimeConfigURL: URL
@@ -14,12 +15,15 @@ struct RuntimeConfigMaterializationRequest: Sendable {
 }
 
 struct RuntimeConfigMaterializationResult: Sendable, Equatable {
+  var profileID: Profile.ID?
   var runtimeConfigURL: URL
   var providerContentURL: URL?
   /// What `ConfigNormalizer` changed about the profile on the way to `runtimeConfigURL`, for
   /// the app log. See `RuntimeConfigGeneration.notes`.
   var normalizationNotes: [String] = []
   var processRoutePlan = NEProcessRoutePlan()
+  var usesSharedSelectionCache = false
+  var rawDefaultSelectionGroups: Set<String> = []
 
   var artifactURLs: [URL] {
     [runtimeConfigURL] + [providerContentURL].compactMap(\.self)
@@ -96,10 +100,13 @@ struct RuntimeConfigMaterializer: Sendable {
       writtenURLs.append(runtimeConfigURL)
       try Task.checkCancellation()
       let result = RuntimeConfigMaterializationResult(
+        profileID: request.profileID,
         runtimeConfigURL: runtimeConfigURL,
         providerContentURL: materializedProviderContentURL,
         normalizationNotes: generation.notes,
-        processRoutePlan: generation.processRoutePlan
+        processRoutePlan: generation.processRoutePlan,
+        usesSharedSelectionCache: generation.usesSharedSelectionCache,
+        rawDefaultSelectionGroups: generation.rawDefaultSelectionGroups
       )
       cleanUpRetainedArtifacts(
         for: request,

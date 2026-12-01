@@ -4891,6 +4891,12 @@ struct ProxyGroup: Identifiable, Codable, Equatable, Sendable {
   var selected: String?
   var nodes: [ProxyNode]
 
+  func displayedSelectionName(isCoreRunning: Bool) -> String? {
+    if let selected, !selected.isEmpty { return selected }
+    guard !isCoreRunning else { return nil }
+    return nodes.first(where: \.isSelectable)?.name
+  }
+
   var allowsManualProxySelection: Bool {
     let normalizedType = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     return normalizedType == "select" || normalizedType == "selector"
@@ -5131,6 +5137,10 @@ struct ConnectionSnapshot: Identifiable, Codable, Equatable, Sendable {
   /// Empty when the rule targets a node or a built-in outbound (`DIRECT`, `REJECT`) directly.
   var policyGroups: [String] {
     chain.dropFirst().reversed().compactMap(\.nonEmptyTrimmed)
+  }
+
+  func usesDifferentProxy(than selected: String, in group: String) -> Bool {
+    zip(chain, chain.dropFirst()).contains { $0 != selected && $1 == group }
   }
 
   /// "Proxy → Auto → JP 01", in the order the traffic takes.

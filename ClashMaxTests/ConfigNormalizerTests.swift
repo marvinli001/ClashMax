@@ -1629,7 +1629,7 @@ final class ConfigNormalizerTests: XCTestCase {
     let groups = try XCTUnwrap(runtimeYAML["proxy-groups"] as? [[String: Any]])
     let proxyGroup = try XCTUnwrap(groups.first(where: { ($0["name"] as? String) == "Proxy" }))
     XCTAssertEqual(providerPath, result.providerContentURL?.path)
-    XCTAssertEqual(proxyGroup["now"] as? String, "Local Node")
+    XCTAssertEqual(proxyGroup["default-selected"] as? String, "Local Node")
     XCTAssertEqual(try String(contentsOf: URL(fileURLWithPath: providerPath), encoding: .utf8), sideLoadedProviderContent)
     XCTAssertEqual(try String(contentsOf: sourceURL, encoding: .utf8), originalProviderContent)
     XCTAssertEqual(try posixPermissions(at: result.runtimeConfigURL), SecureFileIO.privateFilePermissions)
@@ -2617,7 +2617,8 @@ final class ConfigNormalizerTests: XCTestCase {
     let groups = try XCTUnwrap(yaml["proxy-groups"] as? [[String: Any]])
     let proxyGroup = try XCTUnwrap(groups.first(where: { ($0["name"] as? String) == "Proxy" }))
 
-    XCTAssertEqual(proxyGroup["now"] as? String, "Provider Node A")
+    XCTAssertEqual(proxyGroup["default-selected"] as? String, "Provider Node A")
+    XCTAssertNil(proxyGroup["now"])
   }
 
   func testRuntimeConfigRejectsUnknownProviderContentSelectionOverride() throws {
@@ -2637,7 +2638,7 @@ final class ConfigNormalizerTests: XCTestCase {
     let groups = try XCTUnwrap(yaml["proxy-groups"] as? [[String: Any]])
     let proxyGroup = try XCTUnwrap(groups.first(where: { ($0["name"] as? String) == "Proxy" }))
 
-    XCTAssertNil(proxyGroup["now"])
+    XCTAssertNil(proxyGroup["default-selected"])
   }
 
   func testRuntimeConfigAllowsSelectionOverrideForDynamicProviderUseGroup() throws {
@@ -2655,6 +2656,9 @@ final class ConfigNormalizerTests: XCTestCase {
       - name: Auto
         type: url-test
         use: [Remote]
+      - name: All Providers
+        type: select
+        include-all-providers: true
     rules:
       - MATCH,MainGroup
     """
@@ -2662,15 +2666,83 @@ final class ConfigNormalizerTests: XCTestCase {
     let output = try ConfigNormalizer().runtimeConfig(
       from: source,
       overrides: .defaultForLaunch(secret: "secret-token"),
-      selectionOverrides: ["MainGroup": "Provider Node A"]
+      selectionOverrides: ["MainGroup": "Provider Node A", "Auto": "Provider Node A", "All Providers": "Provider Node B"]
     )
     let yaml = try XCTUnwrap(Yams.load(yaml: output) as? [String: Any])
     let groups = try XCTUnwrap(yaml["proxy-groups"] as? [[String: Any]])
     let mainGroup = try XCTUnwrap(groups.first(where: { ($0["name"] as? String) == "MainGroup" }))
     let autoGroup = try XCTUnwrap(groups.first(where: { ($0["name"] as? String) == "Auto" }))
 
-    XCTAssertEqual(mainGroup["now"] as? String, "Provider Node A")
-    XCTAssertNil(autoGroup["now"])
+    XCTAssertEqual(mainGroup["default-selected"] as? String, "Provider Node A")
+    XCTAssertNil(autoGroup["default-selected"])
+    XCTAssertEqual(groups.first(where: { $0["name"] as? String == "All Providers" })?["default-selected"] as? String, "Provider Node B")
+  }
+
+  func testRuntimeSelectionOverridesUseProfileDefaultsWithoutUsingTheSharedCache() throws {
+    let source = """
+    profile:
+      store-selected: true
+      store-fake-ip: true
+    proxy-groups:
+      - name: Proxy
+        type: select
+        proxies: [DIRECT, REJECT]
+        default-selected: REJECT
+        now: ignored
+    """
+    for (preferences, expected) in [(["Proxy": "DIRECT"], "DIRECT"), ([:], "REJECT"), (["Proxy": "Removed"], "REJECT")] {
+      let result = try ConfigNormalizer().generateRuntimeConfig(
+        from: source,
+        overrides: .defaultForLaunch(secret: "secret-token"),
+        selectionOverrides: preferences
+      )
+      let yaml = try XCTUnwrap(Yams.load(yaml: result.yaml) as? [String: Any])
+      let profile = try XCTUnwrap(yaml["profile"] as? [String: Any])
+      let groups = try XCTUnwrap(yaml["proxy-groups"] as? [[String: Any]])
+      XCTAssertFalse(result.usesSharedSelectionCache)
+      XCTAssertEqual(result.rawDefaultSelectionGroups, [])
+      XCTAssertEqual(profile["store-selected"] as? Bool, false)
+      XCTAssertEqual(profile["store-fake-ip"] as? Bool, true)
+      XCTAssertEqual(groups.first?["default-selected"] as? String, expected)
+      XCTAssertEqual(try ProfilePreviewBuilder().groups(from: result.yaml, profileName: "Fixture").first?.selected, expected)
+    }
+  }
+
+  func testRawPatchesRetainFinalSayOverSharedCacheAndExplicitSelectorDefaults() throws {
+    var options = RuntimeConfigOptions.default
+    options.runtimeSnippets = [
+      RuntimeSnippet(name: "Initial", payload: .rawYAML(RawYAMLPatchSettings(yaml: """
+      proxy-groups:
+        - {name: Old, type: select, proxies: [DIRECT], default-selected: DIRECT}
+      """))),
+      RuntimeSnippet(name: "Replace groups", payload: .rawYAML(RawYAMLPatchSettings(yaml: """
+      proxy-groups:
+        - {name: Proxy, type: select, proxies: [DIRECT, REJECT], default-selected: REJECT}
+        - {name: Other, type: select, proxies: [DIRECT, REJECT]}
+      """))),
+      RuntimeSnippet(name: "Append group", payload: .rawYAML(RawYAMLPatchSettings(yaml: """
+      proxy-groups:
+        - {name: Extra, type: select, proxies: [DIRECT], default-selected: DIRECT}
+      """, listStrategy: .append))),
+    ]
+    for explicitlyUseCache in [false, true] {
+      if explicitlyUseCache {
+        options.runtimeSnippets.append(RuntimeSnippet(name: "Shared cache", payload: .rawYAML(RawYAMLPatchSettings(yaml: "profile: {store-selected: true}"))))
+      }
+      let result = try ConfigNormalizer().generateRuntimeConfig(
+        from: Self.minimalProfileSource,
+        overrides: .defaultForLaunch(secret: "secret-token"),
+        options: options,
+        selectionOverrides: ["Proxy": "DIRECT", "Other": "REJECT"]
+      )
+      let yaml = try XCTUnwrap(Yams.load(yaml: result.yaml) as? [String: Any])
+      let profile = try XCTUnwrap(yaml["profile"] as? [String: Any])
+      let groups = try XCTUnwrap(yaml["proxy-groups"] as? [[String: Any]])
+      XCTAssertEqual(profile["store-selected"] as? Bool, explicitlyUseCache)
+      XCTAssertEqual(groups.first?["default-selected"] as? String, "REJECT")
+      XCTAssertEqual(result.usesSharedSelectionCache, explicitlyUseCache)
+      XCTAssertEqual(result.rawDefaultSelectionGroups, ["Proxy", "Extra"])
+    }
   }
 
   func testRuntimeConfigMaterializesAdvancedYAMLWithoutDroppingProviderFields() throws {

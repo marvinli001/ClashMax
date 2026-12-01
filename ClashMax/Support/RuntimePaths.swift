@@ -144,6 +144,7 @@ enum AppError: Error, CustomStringConvertible {
   case noActiveProfile
   case invalidSubscriptionResponse
   case invalidProfileConfig(String)
+  case profileActivationFailed(String)
   case configValidationFailed(String)
   case coreNotReady(String)
   case coreStopFailed(String)
@@ -158,6 +159,8 @@ enum AppError: Error, CustomStringConvertible {
       return "No active profile is selected."
     case .invalidSubscriptionResponse:
       return "The subscription did not return a readable profile response."
+    case let .profileActivationFailed(message):
+      return message
     case let .invalidProfileConfig(message):
       return "Invalid profile config: \(message)"
     case let .configValidationFailed(message):
@@ -186,6 +189,7 @@ enum UserFacingError {
   private static let networkExtensionAppRegistrationRecovery = "macOS has not registered /Applications/ClashMax.app for this Network Extension configuration yet. ClashMax refreshes LaunchServices before starting NE mode; retry once, and restart macOS if the stale system extension state still reports the VPN app is not installed."
 
   static func message(for error: Error) -> String {
+    if case let AppError.profileActivationFailed(message) = error { return message }
     if let appError = error as? AppError {
       // ClashMax wrote this text itself; it is already sized for a banner and
       // cutting it at 220 characters would drop the recovery advice.

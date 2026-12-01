@@ -552,7 +552,6 @@ private struct ProxyGroupNodePane: View {
   var body: some View {
     let canSelect = group.allowsManualProxySelection
       && (appModel.canControlRuntimeProxies || appModel.canSelectProxyOffline)
-    let closesOldConnections = appModel.proxyPageSettings.closesOldConnectionsAfterSwitch
 
     VStack(alignment: .leading, spacing: 0) {
       header
@@ -571,16 +570,16 @@ private struct ProxyGroupNodePane: View {
         .scrollContentBackground(.hidden)
         .contextMenu(forSelectionType: ProxyNode.ID.self) { ids in
           if let node = ids.first.flatMap(node(for:)) {
-            nodeMenu(for: node, canSelect: canSelect, closesOldConnections: closesOldConnections)
+            nodeMenu(for: node, canSelect: canSelect)
           }
         } primaryAction: { ids in
           if let node = ids.first.flatMap(node(for:)) {
-            useNode(node, canSelect: canSelect, closesOldConnections: closesOldConnections)
+            useNode(node, canSelect: canSelect)
           }
         }
         .onKeyPress(.return) {
           guard let node = selectedNodeID.flatMap(node(for:)) else { return .ignored }
-          useNode(node, canSelect: canSelect, closesOldConnections: closesOldConnections)
+          useNode(node, canSelect: canSelect)
           return .handled
         }
         .onChange(of: scrollToCurrentNodeRequest) { _, _ in
@@ -600,7 +599,7 @@ private struct ProxyGroupNodePane: View {
           node: node,
           canSelect: canSelect,
           canTest: canTest(node),
-          onUse: { useNode(node, canSelect: canSelect, closesOldConnections: closesOldConnections) },
+          onUse: { useNode(node, canSelect: canSelect) },
           onTest: { testDelay(for: node) }
         )
         .padding(.horizontal, 12)
@@ -637,9 +636,9 @@ private struct ProxyGroupNodePane: View {
   }
 
   @ViewBuilder
-  private func nodeMenu(for node: ProxyNode, canSelect: Bool, closesOldConnections: Bool) -> some View {
+  private func nodeMenu(for node: ProxyNode, canSelect: Bool) -> some View {
     Button(String(localized: "Use Node")) {
-      useNode(node, canSelect: canSelect, closesOldConnections: closesOldConnections)
+      useNode(node, canSelect: canSelect)
     }
     .disabled(!(canSelect && node.isSelectable))
 
@@ -677,9 +676,9 @@ private struct ProxyGroupNodePane: View {
   /// Double-click, Return and "Use Node" all land here. Re-submitting the node the group already
   /// uses is skipped: it would only send the same selection to the core again (and, with the
   /// close-old-connections preference on, needlessly cut the group's live connections).
-  private func useNode(_ node: ProxyNode, canSelect: Bool, closesOldConnections: Bool) {
+  private func useNode(_ node: ProxyNode, canSelect: Bool) {
     guard canSelect, node.isSelectable, group.selected != node.name else { return }
-    appModel.selectProxy(group: group, node: node, closeOldConnections: closesOldConnections)
+    appModel.selectProxy(group: group, node: node)
   }
 
   private func testDelay(for node: ProxyNode) {

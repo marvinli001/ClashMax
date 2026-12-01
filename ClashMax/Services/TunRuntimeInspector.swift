@@ -663,39 +663,37 @@ struct TunRuntimeInspector: TunRuntimeInspecting {
   }
 
   private func externalTCPCheck() async -> TunDiagnosticCheck {
-    do {
-      let output = try await commandRunner.run(
-        Command.curl,
-        [
-          "-sS",
-          "-o",
-          "/dev/null",
-          "-w",
-          "%{http_code}",
-          "--max-time",
-          "5",
-          AppConstants.defaultDelayTestURL.absoluteString,
-        ]
-      )
-      let statusCode = Int(output.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-      if (200..<400).contains(statusCode) {
-        return TunDiagnosticCheck(
-          id: "external-tcp",
-          title: "External TCP",
-          status: .pass,
-          message: "External TCP probe returned HTTP \(statusCode)."
-        )
+    let endpoints = [AppConstants.defaultDelayTestURL, URL(string: "https://cp.cloudflare.com/generate_204")!]
+    var observations: [String] = []
+    var status: TunDiagnosticStatus = .fail
+    for endpoint in endpoints {
+      if Task.isCancelled {
+        return TunDiagnosticCheck(id: "external-tcp", title: "External TCP", status: .skipped, message: "External TCP probe skipped.")
       }
-      return TunDiagnosticCheck(
-        id: "external-tcp",
-        title: "External TCP",
-        status: .fail,
-        message: "External TCP probe returned HTTP \(statusCode).",
-        detail: outputSnippet(output)
-      )
-    } catch {
-      return commandFailureCheck(id: "external-tcp", title: "External TCP", error: error)
+      let host = endpoint.host() ?? endpoint.absoluteString
+      do {
+        let output = try await commandRunner.run(
+          Command.curl, ["-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "5", endpoint.absoluteString]
+        )
+        guard let httpStatus = Int(output.trimmingCharacters(in: .whitespacesAndNewlines)), httpStatus > 0 else {
+          observations.append("\(host) → no HTTP response")
+          continue
+        }
+        observations.append("\(host) → HTTP \(httpStatus)")
+        if (200..<400).contains(httpStatus) {
+          status = .pass
+          break
+        }
+      } catch {
+        let reason = StructuredLogRedactor.redactCredentials(in: error.localizedDescription)
+        observations.append("\(host) → \(outputSnippet(reason))")
+      }
     }
+
+    return TunDiagnosticCheck(
+      id: "external-tcp", title: "External TCP", status: status,
+      message: observations.joined(separator: "\n")
+    )
   }
 
   private func externalUDPCheck() async -> TunDiagnosticCheck {

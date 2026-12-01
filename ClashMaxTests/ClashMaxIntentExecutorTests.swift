@@ -372,11 +372,11 @@ final class ClashMaxIntentExecutorTests: XCTestCase {
     XCTAssertEqual(message, fmt("Switched to %@.", "Work"))
   }
 
-  func testSelectProfileWhileRunningWaitsForTheRestart() async throws {
-    let target = ClashMaxIntentProfile(id: UUID(), name: "Work", isActive: false)
-    let fake = FakeIntentController(phase: .running(session: earlier))
+  func testSelectProfileDuringAnotherSwitchReportsItsOwnRestart() async throws {
+    let target = ClashMaxIntentProfile(id: UUID(), name: "Work", isActive: true)
+    let fake = FakeIntentController(phase: .transitioning)
     fake.intentProfiles = [target]
-    fake.afterProfileSwitch = [.transitioning, .running(session: later)]
+    fake.profileActivationResult = .restarted
 
     let message = try await executor(fake).selectProfile(id: target.id)
 
@@ -387,23 +387,23 @@ final class ClashMaxIntentExecutorTests: XCTestCase {
     let target = ClashMaxIntentProfile(id: UUID(), name: "Work", isActive: false)
     let fake = FakeIntentController(phase: .running(session: earlier))
     fake.intentProfiles = [target]
-    fake.afterProfileSwitch = [.transitioning, .stopped]
-    fake.lastErrorAfterProfileSwitch = "proxy 0: '' has unset fields: cipher"
+    fake.profileSwitchError = ClashMaxIntentError("Work failed validation. Home is running again.")
 
     await assertFails(
       try await executor(fake).selectProfile(id: target.id),
-      equals: "\(fmt("Switched to %@, but ClashMax did not come back up.", "Work")) proxy 0: '' has unset fields: cipher"
+      equals: "Work failed validation. Home is running again."
     )
   }
 
-  func testSelectProfileThatIsAlreadyActiveDoesNothing() async throws {
+  func testSelectProfileConfirmsAlreadyActiveAfterPendingChanges() async throws {
     let active = ClashMaxIntentProfile(id: UUID(), name: "Home", isActive: true)
     let fake = FakeIntentController()
     fake.intentProfiles = [active]
+    fake.profileActivationResult = .alreadyActive
 
     let message = try await executor(fake).selectProfile(id: active.id)
 
-    XCTAssertEqual(fake.calls, [])
+    XCTAssertEqual(fake.calls, ["profile:\(active.id)"])
     XCTAssertEqual(message, fmt("%@ is already the active profile.", "Home"))
   }
 
@@ -711,10 +711,9 @@ private final class FakeIntentController: ClashMaxIntentControlling {
   var afterStop: [ClashMaxIntentLifecyclePhase] = []
   var afterRestart: [ClashMaxIntentLifecyclePhase] = []
   var afterRoutingSwitch: [ClashMaxIntentLifecyclePhase] = []
-  var afterProfileSwitch: [ClashMaxIntentLifecyclePhase] = []
+  var profileActivationResult: ProfileActivationResult = .selected
   var lastErrorAfterStart: String?
   var lastErrorAfterStop: String?
-  var lastErrorAfterProfileSwitch: String?
   var lastErrorAfterSystemProxy: String?
   var helperStageAfterRoutingSwitch: HelperSetupStage?
   var helperPreparationFailure: String?
@@ -807,12 +806,12 @@ private final class FakeIntentController: ClashMaxIntentControlling {
     pendingHelperStage = helperStageAfterRoutingSwitch
   }
 
-  func selectProfileForIntent(id: UUID) async throws {
+  func selectProfileForIntent(id: UUID) async throws -> ProfileActivationResult {
     calls.append("profile:\(id)")
     if let profileSwitchError {
       throw profileSwitchError
     }
-    play(afterProfileSwitch, lastError: lastErrorAfterProfileSwitch)
+    return profileActivationResult
   }
 
   func selectProxyForIntent(groupName: String, nodeName: String) async throws {

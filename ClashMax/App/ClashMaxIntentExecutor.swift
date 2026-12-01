@@ -20,6 +20,12 @@ struct ClashMaxIntentProfile: Equatable, Sendable {
   var isActive: Bool
 }
 
+enum ProfileActivationResult: Sendable {
+  case alreadyActive
+  case selected
+  case restarted
+}
+
 /// A Shortcuts action that could not do what it was asked. The message is already localized and is
 /// shown to the user verbatim, so it has to name the cause and what to do about it.
 struct ClashMaxIntentError: LocalizedError, Equatable {
@@ -71,7 +77,7 @@ protocol ClashMaxIntentControlling: AnyObject {
   func prepareTunHelperForIntent() async -> String?
   func setSystemProxyEnabledForIntent(_ enabled: Bool) async throws
   func setProxyRoutingModeForIntent(_ mode: ProxyRoutingMode) async throws
-  func selectProfileForIntent(id: UUID) async throws
+  func selectProfileForIntent(id: UUID) async throws -> ProfileActivationResult
   func selectProxyForIntent(groupName: String, nodeName: String) async throws
   func updateAllSubscriptionsForIntent() async -> SubscriptionUpdateBatchReport
   func applyCurrentNetworkPolicyForIntent() async -> NetworkPolicyApplyOutcome
@@ -209,19 +215,14 @@ struct ClashMaxIntentExecutor {
     guard let profile = controller.intentProfiles.first(where: { $0.id == id }) else {
       throw ClashMaxIntentError(String(localized: "That profile no longer exists in ClashMax."))
     }
-    guard !profile.isActive else {
+    switch try await controller.selectProfileForIntent(id: id) {
+    case .alreadyActive:
       return String(format: String(localized: "%@ is already the active profile."), profile.name)
-    }
-    let phaseBefore = controller.intentLifecyclePhase
-    try await controller.selectProfileForIntent(id: id)
-    guard case let .running(session) = phaseBefore else {
+    case .selected:
       return String(format: String(localized: "Switched to %@."), profile.name)
+    case .restarted:
+      return String(format: String(localized: "Switched to %@ and restarted ClashMax."), profile.name)
     }
-    try await waitUntilRunning(
-      replacing: session,
-      failure: String(format: String(localized: "Switched to %@, but ClashMax did not come back up."), profile.name)
-    )
-    return String(format: String(localized: "Switched to %@ and restarted ClashMax."), profile.name)
   }
 
   /// Groups a node can be picked in by hand: `select` groups on the running core.

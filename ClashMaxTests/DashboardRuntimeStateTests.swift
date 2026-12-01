@@ -1011,18 +1011,19 @@ final class DashboardRuntimeStateTests: XCTestCase {
     proxies:
       - { name: Japan, type: vless, server: example.net, port: 443, uuid: 00000000-0000-0000-0000-000000000000 }
     proxy-groups:
-      - { name: Elite, type: select, proxies: [Japan, DIRECT] }
+      - { name: Elite, type: select, proxies: [Japan, DIRECT], default-selected: Japan }
     rules:
       - MATCH,Elite
     """.write(to: configURL, atomically: true, encoding: .utf8)
 
     let store = ProfileStore(paths: paths, keychain: InMemorySecretStore())
-    _ = try await store.importLocalConfig(from: configURL)
+    let second = try await store.importLocalConfig(from: configURL)
+    let first = try await store.importLocalConfig(from: configURL)
     let defaults = UserDefaults(suiteName: "ClashMaxPreviewTests-\(UUID().uuidString)")!
     let model = AppModel(paths: paths, profileStore: store, defaults: defaults)
     await model.waitForProfilePreviewRefresh()
     let group = try XCTUnwrap(model.visibleProxyGroups.first)
-    let node = try XCTUnwrap(group.nodes.first)
+    let node = try XCTUnwrap(group.nodes.first { $0.name == "DIRECT" })
 
     model.selectProxy(group: group, node: node)
 
@@ -1034,6 +1035,16 @@ final class DashboardRuntimeStateTests: XCTestCase {
     XCTAssertNil(model.lastError)
     XCTAssertEqual(model.appNotice?.tone, .warning)
     XCTAssertEqual(model.appNotice?.message, "Start the core before selecting proxies or testing delay.")
+
+    let selectedSecond = await model.selectProfileAsync(second)
+    XCTAssertTrue(selectedSecond)
+    XCTAssertNil(model.previewSelections[group.name])
+    XCTAssertEqual(model.visibleProxyGroups.first?.selected, "Japan")
+
+    let selectedFirst = await model.selectProfileAsync(first)
+    XCTAssertTrue(selectedFirst)
+    XCTAssertEqual(model.previewSelections[group.name], "DIRECT")
+    XCTAssertEqual(model.visibleProxyGroups.first?.selected, "DIRECT")
   }
 
   func testEarlyRuntimeAPIClientDoesNotEnableDelayBeforeCoreIsRunning() async throws {
@@ -1332,43 +1343,25 @@ final class DashboardRuntimeStateTests: XCTestCase {
     let firstProfile = try await store.importLocalConfig(from: firstConfigURL)
     let secondProfile = try await store.importLocalConfig(from: secondConfigURL)
     let launcher = CountingProcessLauncher()
-    let controller = CoreProcessController(
-      launcher: launcher,
-      validator: RecordingRuntimeConfigValidator(result: .success(())),
-      readinessProbe: RecordingCoreReadinessProbe(),
-      reaper: RecordingCoreProcessReaper(),
-      portChecker: EmptyRuntimePortChecker()
-    )
-    let model = try AppModel(
-      paths: paths,
-      profileStore: store,
-      coreController: controller,
-      systemProxyController: SystemProxyController(commandRunner: RecordingCommandRunner(outputs: Self.defaultNetworkSetupOutputs())),
-      defaults: Self.makeIsolatedDefaults(),
-      bundledCoreURLProvider: { URL(fileURLWithPath: "/tmp/mihomo") }
-    )
+    let model = try makeProfileSelectionModel(paths: paths, store: store, launcher: launcher)
     let didSelectFirstProfile = await model.selectProfileAsync(firstProfile)
     XCTAssertTrue(didSelectFirstProfile)
+    XCTAssertEqual(launcher.launchCount, 0)
     model.warmPreviewRuntimeOnLaunch()
-    for _ in 0..<500 where launcher.launchCount < 1 || !model.previewRuntimeActive {
-      await Task.yield()
-      try? await Task.sleep(nanoseconds: 1_000_000)
-    }
+    await waitUntil { model.previewRuntimeActive && model.canControlRuntimeProxies }
+    XCTAssertEqual(launcher.launchCount, 1)
 
     let didSelectSecondProfile = await model.selectProfileAsync(secondProfile)
     XCTAssertTrue(didSelectSecondProfile)
-
-    for _ in 0..<700 where launcher.launchCount < 2 || !model.previewRuntimeActive || model.runtimeOwner != .preview {
-      await Task.yield()
-      try? await Task.sleep(nanoseconds: 1_000_000)
-    }
-
     XCTAssertEqual(launcher.launchCount, 2)
     XCTAssertTrue(model.previewRuntimeActive)
+    XCTAssertEqual(model.runtimeOwner, .preview)
+    XCTAssertFalse(model.isRunning)
     let runtimeConfigPath = try XCTUnwrap(launcher.launchedConfigPaths.last)
     let runtimeConfig = try String(contentsOfFile: runtimeConfigPath, encoding: .utf8)
     XCTAssertTrue(runtimeConfig.contains("Singapore"))
     XCTAssertFalse(runtimeConfig.contains("Japan"))
+    await model.leavePreviewRuntime()
   }
 
   func testPreviewRuntimeAllowsDelayTestingWhileMainProxySwitchIsOff() async throws {
@@ -6549,7 +6542,7 @@ final class DashboardRuntimeStateTests: XCTestCase {
       host: "old.example",
       upload: 0,
       download: 0,
-      chain: ["Proxy", "Japan"],
+      chain: ["Japan", "Proxy", "Streaming"],
       rule: nil,
       startedAt: nil
     )
@@ -6559,38 +6552,43 @@ final class DashboardRuntimeStateTests: XCTestCase {
       host: "new.example",
       upload: 0,
       download: 0,
-      chain: ["Proxy", "Singapore"],
+      chain: ["Singapore", "Proxy"],
       rule: nil,
       startedAt: nil
     )
+    var otherGroupConnection = staleConnection
+    otherGroupConnection.id = "other"
+    otherGroupConnection.chain = ["Japan", "Other"]
+    var earlierConnection = staleConnection
+    earlierConnection.id = "earlier"
+    earlierConnection.chain = ["Seoul", "Proxy"]
     let client = RecordingMihomoController(
       proxyGroupsResponse: [
         ProxyGroup(name: "Proxy", type: "select", selected: "Singapore", nodes: group.nodes),
       ],
-      connectionsResponse: [currentConnection],
+      connectionsResponse: [staleConnection, earlierConnection, currentConnection, otherGroupConnection],
       testDelayResult: 73
     )
-    let model = try await makeRunningRuntimeModel(client: client, initialProxyGroups: [group])
-    model.connections = [staleConnection, currentConnection]
+    let first = Self.makePublicIPInfo(ip: "203.0.113.1", fetchedAt: Date())
+    let second = Self.makePublicIPInfo(ip: "198.51.100.9", fetchedAt: Date())
+    let model = try await makeRunningRuntimeModel(
+      client: client, initialProxyGroups: [group], publicIPInfoClient: RecordingPublicIPInfoFetcher(infos: [first, second])
+    )
+    model.updateProxyPageSettings { $0.closesOldConnectionsAfterSwitch = true }
+    model.refreshPublicIPInfo()
+    try await Self.waitForPublicIPInfo(model, expectedIP: first.ipAddress)
+    model.selectProxy(group: group, node: group.nodes[1])
 
-    model.selectProxy(group: group, node: group.nodes[1], closeOldConnections: true)
-
-    for _ in 0..<80 {
-      let selectedProxyRequests = await client.selectedProxyRequests()
-      let closedConnectionIDs = await client.closedConnectionIDs()
-      if selectedProxyRequests == ["Proxy:Singapore"], closedConnectionIDs == ["stale"] {
-        break
-      }
-      await Task.yield()
-      try? await Task.sleep(nanoseconds: 1_000_000)
-    }
+    await waitUntil { Set(model.connections.map(\.id)) == ["current", "other"] && model.closingConnectionIDs.isEmpty }
 
     let selectedProxyRequests = await client.selectedProxyRequests()
     let closedConnectionIDs = await client.closedConnectionIDs()
     XCTAssertEqual(selectedProxyRequests, ["Proxy:Singapore"])
-    XCTAssertEqual(closedConnectionIDs, ["stale"])
+    XCTAssertEqual(Set(closedConnectionIDs), ["stale", "earlier"])
     XCTAssertFalse(model.connections.contains(where: { $0.id == "stale" }))
     XCTAssertTrue(model.connections.contains(where: { $0.id == "current" }))
+    XCTAssertTrue(model.connections.contains(where: { $0.id == "other" }))
+    try await Self.waitForPublicIPInfo(model, expectedIP: second.ipAddress)
   }
 
   func testSelectingAutomaticProxyGroupDoesNotCallRuntimeAPI() async throws {
@@ -6636,15 +6634,17 @@ final class DashboardRuntimeStateTests: XCTestCase {
 
     model.selectProxy(group: group, node: group.nodes[1])
 
-    XCTAssertEqual(model.previewSelections["Proxy"], "DIRECT")
-    XCTAssertEqual(model.proxyGroups.first?.selected, "DIRECT")
-    await waitUntil { await client.selectedProxyRequestCount() != 0 }
+    XCTAssertNil(model.previewSelections["Proxy"])
+    XCTAssertEqual(model.visibleProxyGroups.first?.selected, "Japan")
+    await waitUntil { !model.proxySelectionInFlightGroups.contains(group.id) }
 
     let selectedProxyRequests = await client.selectedProxyRequests()
     XCTAssertEqual(selectedProxyRequests, ["Proxy:DIRECT"])
+    XCTAssertEqual(model.visibleProxyGroups.first?.selected, "DIRECT")
+    XCTAssertEqual(model.previewSelections["Proxy"], "DIRECT")
   }
 
-  func testSelectingProxyInPreviewRuntimeRollsBackOnAPIError() async throws {
+  func testFailedPreviewSelectionDoesNotCreateAPreference() async throws {
     let group = ProxyGroup(
       name: "Proxy",
       type: "select",
@@ -6667,7 +6667,7 @@ final class DashboardRuntimeStateTests: XCTestCase {
     await waitUntil { model.lastError != nil }
 
     XCTAssertEqual(model.proxyGroups.first?.selected, "Japan")
-    XCTAssertEqual(model.previewSelections["Proxy"], "Japan")
+    XCTAssertNil(model.previewSelections["Proxy"])
     XCTAssertEqual(model.lastError, "switch refused")
   }
 
@@ -6698,6 +6698,98 @@ final class DashboardRuntimeStateTests: XCTestCase {
     XCTAssertEqual(selectedProxyRequests, ["Proxy:DIRECT"])
     XCTAssertEqual(model.proxyGroups.first?.selected, "DIRECT")
     XCTAssertEqual(model.previewSelections["Proxy"], "DIRECT")
+  }
+
+  func testIntentSelectionRequiresMatchingReadbackBeforePersisting() async throws {
+    let nodes = ["Japan", "DIRECT", "Returned"].map {
+      ProxyNode(name: $0, type: "direct", delay: nil, isSelectable: true)
+    }
+    let group = ProxyGroup(name: "Proxy", type: "Selector", selected: "Japan", nodes: nodes)
+    var actual = group
+    actual.selected = "Returned"
+    let client = RecordingMihomoController(proxyGroupsResponse: [actual], testDelayResult: 0)
+    let model = try await makeRunningRuntimeModel(client: client, initialProxyGroups: [group])
+    let profileID = try XCTUnwrap(model.profileStore.activeProfileID)
+    model.previewSelections = ["Proxy": "Japan"]
+    model.proxyPreview.saveSelections(for: profileID)
+
+    do {
+      try await model.selectProxyForIntent(groupName: "Proxy", nodeName: "DIRECT")
+      XCTFail("The controller accepted the request but still reports another member.")
+    } catch {
+      let requests = await client.selectedProxyRequests()
+      XCTAssertEqual(requests, ["Proxy:DIRECT"])
+    }
+    XCTAssertEqual(model.visibleProxyGroups.first?.selected, "Returned")
+    XCTAssertEqual(model.previewSelections["Proxy"], "Japan")
+    XCTAssertEqual(model.proxyPreview.backupSelections()[profileID.uuidString]?["Proxy"], "Japan")
+  }
+
+  func testCompletingSelectionAfterProfileChangeDoesNotWriteToNewProfile() async throws {
+    let group = ProxyGroup(name: "Proxy", type: "Selector", selected: "Japan", nodes: [
+      ProxyNode(name: "Japan", type: "direct", delay: nil, isSelectable: true),
+      ProxyNode(name: "DIRECT", type: "direct", delay: nil, isSelectable: true),
+    ])
+    var confirmed = group
+    confirmed.selected = "DIRECT"
+    let client = RecordingMihomoController(proxyGroupsResponse: [confirmed], testDelayResult: 0)
+    let model = try await makeRunningRuntimeModel(client: client, initialProxyGroups: [group])
+    let store = model.profileStore
+    let original = try XCTUnwrap(store.activeProfile)
+    await client.onNextSelection {
+      _ = try await store.importLocalConfig(from: URL(fileURLWithPath: original.originalConfigPath))
+    }
+
+    do {
+      try await model.selectProxyForIntent(groupName: group.name, nodeName: "DIRECT")
+      XCTFail("Selection for the previous profile must not report success.")
+    } catch is CancellationError {}
+
+    let requests = await client.selectedProxyRequests()
+    XCTAssertEqual(requests, ["Proxy:DIRECT"])
+    let nextID = try XCTUnwrap(store.activeProfileID)
+    XCTAssertNotEqual(nextID, original.id)
+    XCTAssertNil(model.proxyPreview.backupSelections()[nextID.uuidString])
+    XCTAssertNil(model.previewSelections["Proxy"])
+    XCTAssertTrue(model.visibleProxyGroups.isEmpty)
+    XCTAssertNil(model.lastError)
+  }
+
+  func testHotReloadRestoresProviderSelectionOnceAndSubsequentRefreshShowsCoreSelection() async throws {
+    let group = ProxyGroup(name: "Proxy", type: "Selector", selected: "Japan", nodes: [
+      ProxyNode(name: "Japan", type: "direct", delay: nil, isSelectable: true),
+      ProxyNode(name: "Provider: Remote", type: "provider", delay: nil, isSelectable: false, providerName: "Remote"),
+    ])
+    let provider = ProxyProvider(name: "Remote", type: "http", vehicleType: nil, updatedAt: nil, proxies: [
+      ProxyNode(name: "Provider Node", type: "vless", delay: nil, isSelectable: true),
+    ])
+    var confirmed = group
+    confirmed.selected = "Provider Node"
+    let client = RecordingMihomoController(proxyGroupsResponses: [[group], [confirmed]], proxyProvidersResponse: [provider], testDelayResults: [0])
+    let model = try await makeRunningRuntimeModel(client: client, proxyPortReadinessProbe: RecordingProxyPortReadinessProbe())
+    let profileID = try XCTUnwrap(model.profileStore.activeProfileID)
+    model.previewSelections = ["Proxy": "Provider Node"]
+    model.proxyPreview.saveSelections(for: profileID)
+
+    model.setLogLevel("debug")
+    await waitUntil { model.proxyGroups.first?.selected == "Provider Node" && !model.runtimeDataLoading }
+
+    let reloads = await client.reloadRequestPaths()
+    let restoreRequests = await client.selectedProxyRequests()
+    let reads = await client.proxyGroupsRequestCount()
+    XCTAssertEqual(reloads.count, 1)
+    XCTAssertEqual(restoreRequests, ["Proxy:Provider Node"])
+    XCTAssertGreaterThanOrEqual(reads, 2)
+    XCTAssertEqual(model.proxyPreview.backupSelections()[profileID.uuidString]?["Proxy"], "Provider Node")
+
+    await client.setProxyGroupsResponse([group])
+    model.reloadRuntimeData()
+    await waitUntil { !model.runtimeDataLoading }
+
+    let allRequests = await client.selectedProxyRequests()
+    XCTAssertEqual(allRequests, restoreRequests)
+    XCTAssertEqual(model.visibleProxyGroups.first?.selected, "Japan")
+    XCTAssertEqual(model.previewSelections["Proxy"], "Provider Node")
   }
 
   func testDelayTestingKeepsLatestResultForSameNode() async throws {
@@ -8135,6 +8227,7 @@ final class DashboardRuntimeStateTests: XCTestCase {
     model.reloadRuntimeData()
     await waitUntil { await client.proxyGroupsRequestCount() != 0 }
 
+    model.reloadRuntimeData()
     let secondConfigURL = FileManager.default.temporaryDirectory
       .appendingPathComponent("ClashMaxSecondProfile-\(UUID().uuidString).yaml")
     try Self.writeProxyConfig(named: "Singapore", to: secondConfigURL)
@@ -8160,6 +8253,8 @@ final class DashboardRuntimeStateTests: XCTestCase {
     )
     XCTAssertEqual(firstSummary.rows.first?.providerName, "Remote")
     XCTAssertFalse(secondSummary.hasData)
+    XCTAssertTrue(model.proxyProviders.isEmpty)
+    XCTAssertFalse(model.runtimeDataLoading)
   }
 
   func testCancelledRuntimeActionsDoNotPublishStaleErrorsAfterTermination() async throws {
@@ -10173,6 +10268,33 @@ final class DashboardRuntimeStateTests: XCTestCase {
     XCTAssertEqual(model.tunDiagnostics.overallStatus, .fail)
   }
 
+  func testSwitchingNodeRetestsExternalConnectivityInTunMode() async throws {
+    let target = ProxyNode(name: "B", type: "direct", delay: nil, isSelectable: true)
+    var group = ProxyGroup(name: "Choice", type: "select", selected: "A", nodes: [target])
+    let previousGroup = group
+    group.selected = target.name
+    let snapshots = [TunDiagnosticStatus.fail, .pass].enumerated().map { index, status in
+      Self.tunDiagnosticsSnapshot(
+        checks: [TunDiagnosticCheck(id: "external-tcp", title: "External TCP", status: status, message: status.displayName)],
+        includeExternal: true, time: TimeInterval(index)
+      )
+    }
+    let inspector = RecordingTunRuntimeInspector(snapshots: snapshots)
+    let model = try await makeRunningTunnelModel(
+      client: RecordingMihomoController(proxyGroupsResponse: [group], testDelayResult: 0),
+      helperTransport: ReadyTunnelHelperTransport(), tunRuntimeInspector: inspector
+    )
+    model.proxyGroups = [previousGroup]
+    model.refreshTunDiagnostics()
+    await waitUntil { model.tunDiagnostics == snapshots[0] }
+
+    try await model.selectProxyForIntent(groupName: group.name, nodeName: target.name)
+
+    await waitUntil { model.tunDiagnostics == snapshots[1] }
+    let requests = await inspector.configurations()
+    XCTAssertEqual(requests.map(\.includeExternal), [true, true])
+  }
+
   func testTunDiagnosticsManualRefreshUsesRequestedExternalProbeFlag() async throws {
     let paths = try Self.makeRuntimePaths()
     let configURL = paths.appSupport.appendingPathComponent("profile.yaml")
@@ -11189,37 +11311,277 @@ final class DashboardRuntimeStateTests: XCTestCase {
     let secondProfile = try await store.importLocalConfig(from: secondConfigURL)
     try await store.select(store.profiles[0])
     let launcher = CountingProcessLauncher()
-    let controller = CoreProcessController(
-      launcher: launcher,
-      validator: RecordingRuntimeConfigValidator(result: .success(())),
-      readinessProbe: RecordingCoreReadinessProbe(),
-      reaper: RecordingCoreProcessReaper(),
-      portChecker: EmptyRuntimePortChecker()
-    )
-    let model = try AppModel(
-      paths: paths,
-      profileStore: store,
-      coreController: controller,
-      systemProxyController: SystemProxyController(commandRunner: RecordingCommandRunner(outputs: Self.defaultNetworkSetupOutputs())),
-      defaults: Self.makeIsolatedDefaults()
-    )
+    let model = try makeProfileSelectionModel(paths: paths, store: store, launcher: launcher)
 
     model.start()
-    for _ in 0..<120 where launcher.launchCount < 1 {
-      await Task.yield()
-      try? await Task.sleep(nanoseconds: 1_000_000)
-    }
+    await waitUntil { model.runtimeOwner == .user && model.isRunning && !model.startInFlight }
+    XCTAssertEqual(launcher.launchCount, 1)
 
-    await model.selectProfileAsync(secondProfile)
+    let didSelect = await model.selectProfileAsync(secondProfile)
 
-    for _ in 0..<6_000 where launcher.launchCount < 2 {
-      await Task.yield()
-      try? await Task.sleep(nanoseconds: 1_000_000)
-    }
-
+    XCTAssertTrue(didSelect)
     XCTAssertEqual(store.activeProfileID, secondProfile.id)
+    XCTAssertTrue(model.isRunning)
+    XCTAssertFalse(model.startInFlight)
     XCTAssertEqual(launcher.launchCount, 2)
     XCTAssertTrue(launcher.launchedConfigPaths.last?.contains(secondProfile.id.uuidString) == true)
+    let cleanedUp = await model.prepareForTermination()
+    XCTAssertTrue(cleanedUp)
+  }
+
+  func testProfileActivationAppliesImportedFileAndSubscriptionBeforeReturning() async throws {
+    let (coordinator, store, first, source) = try await makeProfileActivationFixture()
+    var stopped: [Profile.ID] = []
+    var started: [Profile.ID] = []
+    coordinator.configureRuntimeHooks(
+      prepareProfileActivation: {
+        try stopped.append(XCTUnwrap(store.activeProfileID))
+        return .running
+      },
+      startProfileRuntime: { mode in
+        XCTAssertEqual(mode, .running)
+        try started.append(XCTUnwrap(store.activeProfileID))
+      }
+    )
+
+    let local = try await coordinator.importLocalProfile(from: source)
+    XCTAssertEqual(stopped, [first.id])
+    XCTAssertEqual(started, [local.id])
+
+    let yaml = try String(contentsOf: source, encoding: .utf8)
+    let added = try await coordinator.addSubscription(
+      url: XCTUnwrap(URL(string: "https://example.test/profile")),
+      session: URLSession(configuration: URLProtocolRecorder.configurationReturning(yaml))
+    )
+    let subscription = try XCTUnwrap(added)
+    XCTAssertEqual(stopped, [first.id, local.id])
+    XCTAssertEqual(started, [local.id, subscription.id])
+    XCTAssertEqual(store.activeProfileID, subscription.id)
+  }
+
+  func testProfileActivationDoesNotStartWhenStopFailsAndAllowsRetry() async throws {
+    let (coordinator, store, first, source) = try await makeProfileActivationFixture()
+    let target = try await store.importLocalConfig(from: source, activate: false)
+    var refusesStop = true
+    var starts: [Profile.ID] = []
+    coordinator.configureRuntimeHooks(
+      prepareProfileActivation: {
+        if refusesStop { throw AppError.coreStopFailed("still running") }
+        return .running
+      },
+      startProfileRuntime: { _ in try starts.append(XCTUnwrap(store.activeProfileID)) }
+    )
+
+    await XCTAssertThrowsErrorAsync { try await coordinator.selectProfile(target) }
+    XCTAssertEqual(store.activeProfileID, first.id)
+    XCTAssertTrue(starts.isEmpty)
+
+    refusesStop = false
+    let result = try await coordinator.selectProfile(target)
+    XCTAssertEqual(result, .restarted)
+    XCTAssertEqual(store.activeProfileID, target.id)
+    XCTAssertEqual(starts, [target.id])
+  }
+
+  func testStoppingAfterFailedProfileChangeKeepsNextSelectionStopped() async throws {
+    let paths = try Self.makeRuntimePaths()
+    let source = paths.appSupport.appendingPathComponent("profile.yaml")
+    try Self.writeProxyConfig(named: "Local", to: source)
+    let store = ProfileStore(paths: paths, keychain: InMemorySecretStore())
+    let first = try await store.importLocalConfig(from: source)
+    let second = try await store.importLocalConfig(from: source, activate: false)
+    let third = try await store.importLocalConfig(from: source, activate: false)
+    let launcher = CountingProcessLauncher()
+    let manager = RecordingTransparentProxyManager()
+    let model = try makeProfileSelectionModel(
+      paths: paths, store: store, launcher: launcher,
+      networkExtensionController: NetworkExtensionController(
+        systemExtensionRequester: StaticSystemExtensionRequester(activationState: .activated),
+        transparentProxyManager: manager,
+        launchServicesRegistrar: RecordingLaunchServicesRegistrar(),
+        diagnosticsURL: paths.runtime.appendingPathComponent("ne-diagnostics.json")
+      )
+    )
+    model.setProxyRoutingMode(.neProxy)
+    model.start()
+    await waitUntil { model.runtimeOwner == .networkExtension && !model.startInFlight }
+    XCTAssertTrue(model.isRunning)
+    manager.stopError = AppError.coreNotReady("transparent proxy stop refused")
+    manager.onStop = { [weak model] in model?.stop() }
+
+    let switched = await model.selectProfileAsync(second)
+    XCTAssertFalse(switched)
+    XCTAssertEqual(store.activeProfileID, first.id)
+    XCTAssertEqual(launcher.launchCount, 1)
+    XCTAssertEqual(manager.stopIdentifiers.count, 1)
+
+    manager.onStop = nil
+    manager.stopError = nil
+    model.stop()
+    await waitUntil { model.intentLifecyclePhase == .stopped }
+    XCTAssertEqual(model.runtimeOwner, .stopped)
+
+    let selected = await model.selectProfileAsync(third)
+    XCTAssertTrue(selected)
+    XCTAssertEqual(store.activeProfileID, third.id)
+    XCTAssertEqual(model.intentLifecyclePhase, .stopped)
+    XCTAssertFalse(model.isRunning)
+    XCTAssertEqual(launcher.launchCount, 1)
+  }
+
+  func testProfileActivationRestoresPreviousRuntimeAndKeepsRejectedImportForRetry() async throws {
+    let (coordinator, store, first, source) = try await makeProfileActivationFixture()
+    var rejectsImport = true
+    var starts: [Profile.ID] = []
+    coordinator.configureRuntimeHooks(
+      prepareProfileActivation: { .running },
+      startProfileRuntime: { _ in
+        let id = try XCTUnwrap(store.activeProfileID)
+        starts.append(id)
+        if rejectsImport, id != first.id { throw AppError.coreNotReady("target rejected") }
+      }
+    )
+
+    await XCTAssertThrowsErrorAsync { try await coordinator.importLocalProfile(from: source) }
+    let saved = try XCTUnwrap(store.profiles.first { $0.id != first.id })
+    XCTAssertEqual(starts, [saved.id, first.id])
+    XCTAssertEqual(store.activeProfileID, first.id)
+
+    rejectsImport = false
+    let result = try await coordinator.selectProfile(saved)
+    XCTAssertEqual(result, .restarted)
+    XCTAssertEqual(starts, [saved.id, first.id, saved.id])
+    XCTAssertEqual(store.activeProfileID, saved.id)
+  }
+
+  func testProfileActivationReportsBothTargetAndRecoveryFailures() async throws {
+    let (coordinator, store, first, source) = try await makeProfileActivationFixture()
+    let target = try await store.importLocalConfig(from: source, activate: false)
+    var starts: [Profile.ID] = []
+    coordinator.configureRuntimeHooks(
+      prepareProfileActivation: { .running },
+      startProfileRuntime: { _ in
+        let id = try XCTUnwrap(store.activeProfileID)
+        starts.append(id)
+        throw AppError.coreNotReady(id == first.id ? "previous failed" : "target failed")
+      }
+    )
+
+    await XCTAssertThrowsErrorAsync { try await coordinator.selectProfile(target) } handler: { error in
+      let message = UserFacingError.message(for: error)
+      XCTAssertTrue(message.contains("target failed"), message)
+      XCTAssertTrue(message.contains("previous failed"), message)
+    }
+    XCTAssertEqual(starts, [target.id, first.id])
+    XCTAssertEqual(store.activeProfileID, first.id)
+  }
+
+  func testProfileActivationDoesNotLaunchRecoveryWhileTargetMayStillBeRunning() async throws {
+    let (coordinator, store, _, source) = try await makeProfileActivationFixture()
+    let target = try await store.importLocalConfig(from: source, activate: false)
+    var stopped: [Profile.ID] = []
+    var started: [Profile.ID] = []
+    coordinator.configureRuntimeHooks(
+      prepareProfileActivation: {
+        try stopped.append(XCTUnwrap(store.activeProfileID))
+        return .running
+      },
+      startProfileRuntime: { _ in
+        try started.append(XCTUnwrap(store.activeProfileID))
+        if started.count == 1 { throw AppError.coreStopFailed("target cleanup unconfirmed") }
+      }
+    )
+
+    await XCTAssertThrowsErrorAsync { try await coordinator.selectProfile(target) }
+    XCTAssertEqual(started, [target.id])
+    XCTAssertEqual(store.activeProfileID, target.id)
+
+    let retry = try await coordinator.selectProfile(target)
+    XCTAssertEqual(retry, .restarted)
+    XCTAssertEqual(stopped.last, target.id)
+    XCTAssertEqual(started, [target.id, target.id])
+  }
+
+  func testProfileActivationSerializesOverlappingSwitches() async throws {
+    let (coordinator, store, first, source) = try await makeProfileActivationFixture()
+    let second = try await store.importLocalConfig(from: source, activate: false)
+    let third = try await store.importLocalConfig(from: source, activate: false)
+    var stopped: [Profile.ID] = []
+    var started: [Profile.ID] = []
+    var resume: CheckedContinuation<Void, Never>?
+    coordinator.configureRuntimeHooks(
+      prepareProfileActivation: {
+        try stopped.append(XCTUnwrap(store.activeProfileID))
+        return .running
+      },
+      startProfileRuntime: { _ in
+        let id = try XCTUnwrap(store.activeProfileID)
+        if id == second.id {
+          await withCheckedContinuation { resume = $0 }
+        }
+        started.append(id)
+      }
+    )
+
+    let switchToSecond = Task { try await coordinator.selectProfile(second) }
+    await waitUntil { resume != nil }
+    guard let resume else { return XCTFail("Second profile never reached startup") }
+    var requestedThird = false
+    let switchToThird = Task {
+      requestedThird = true
+      return try await coordinator.selectProfile(third)
+    }
+    await waitUntil { requestedThird }
+    XCTAssertEqual(stopped, [first.id])
+    XCTAssertEqual(store.activeProfileID, second.id)
+    resume.resume()
+
+    let secondResult = try await switchToSecond.value
+    let thirdResult = try await switchToThird.value
+    XCTAssertEqual(secondResult, .restarted)
+    XCTAssertEqual(thirdResult, .restarted)
+    XCTAssertEqual(stopped, [first.id, second.id])
+    XCTAssertEqual(started, [second.id, third.id])
+    XCTAssertEqual(store.activeProfileID, third.id)
+  }
+
+  private func makeProfileSelectionModel(
+    paths: RuntimePaths,
+    store: ProfileStore,
+    launcher: CountingProcessLauncher,
+    networkExtensionController: NetworkExtensionController = NetworkExtensionController()
+  ) throws -> AppModel {
+    let client = RecordingMihomoController(proxyGroupsResponse: [], testDelayResult: 0)
+    return try AppModel(
+      paths: paths,
+      profileStore: store,
+      coreController: CoreProcessController(
+        launcher: launcher,
+        validator: RecordingRuntimeConfigValidator(result: .success(())),
+        readinessProbe: RecordingCoreReadinessProbe(),
+        reaper: RecordingCoreProcessReaper(),
+        portChecker: EmptyRuntimePortChecker()
+      ),
+      systemProxyController: SystemProxyController(commandRunner: RecordingCommandRunner(outputs: Self.defaultNetworkSetupOutputs())),
+      networkExtensionController: networkExtensionController,
+      proxyPortReadinessProbe: RecordingProxyPortReadinessProbe(),
+      publicIPInfoClient: RecordingPublicIPInfoFetcher(infos: [Self.makePublicIPInfo(ip: "192.0.2.1", fetchedAt: Date())]),
+      defaults: Self.makeIsolatedDefaults(),
+      bundledCoreURLProvider: { paths.appSupport.appendingPathComponent("fake-mihomo") },
+      runtimeClient: { _ in client }
+    )
+  }
+
+  private func makeProfileActivationFixture() async throws -> (ProfileCoordinator, ProfileStore, Profile, URL) {
+    let paths = try Self.makeRuntimePaths()
+    let initialSource = paths.appSupport.appendingPathComponent("initial.yaml")
+    let newSource = paths.appSupport.appendingPathComponent("next.yaml")
+    try Self.writeProxyConfig(named: "Initial", to: initialSource)
+    try Self.writeProxyConfig(named: "Next", to: newSource)
+    let store = ProfileStore(paths: paths, keychain: InMemorySecretStore())
+    let first = try await store.importLocalConfig(from: initialSource)
+    let coordinator = try ProfileCoordinator(profileStore: store, proxyPreview: ProxyPreviewStore(defaults: Self.makeIsolatedDefaults()))
+    return (coordinator, store, first, newSource)
   }
 
   func testDeletingRunningActiveProfileRestartsRuntimeWithNextProfile() async throws {
@@ -12920,6 +13282,7 @@ final class DashboardRuntimeStateTests: XCTestCase {
   private func makeRunningRuntimeModel(
     client: any MihomoAPIControlling,
     initialProxyGroups: [ProxyGroup] = [],
+    publicIPInfoClient: (any PublicIPInfoFetching)? = nil,
     delayStateCacheTTL: TimeInterval = 600,
     systemProxyController: SystemProxyController? = nil,
     proxyPortReadinessProbe: any ProxyPortReadinessProbing = SocksProxyReadinessProbe(),
@@ -12952,6 +13315,9 @@ final class DashboardRuntimeStateTests: XCTestCase {
       ),
       proxyPortReadinessProbe: proxyPortReadinessProbe,
       apiClient: client,
+      publicIPInfoClient: publicIPInfoClient ?? RecordingPublicIPInfoFetcher(infos: [
+        Self.makePublicIPInfo(ip: "203.0.113.1", fetchedAt: Date()),
+      ]),
       defaults: resolvedDefaults,
       delayStateCacheTTL: delayStateCacheTTL
     )
@@ -13006,6 +13372,7 @@ final class DashboardRuntimeStateTests: XCTestCase {
       proxyPortReadinessProbe: proxyPortReadinessProbe ?? RecordingProxyPortReadinessProbe(),
       tunRuntimeInspector: tunRuntimeInspector,
       apiClient: client,
+      publicIPInfoClient: RecordingPublicIPInfoFetcher(infos: [Self.makePublicIPInfo(ip: "203.0.113.1", fetchedAt: Date())]),
       defaults: effectiveDefaults
     )
     model.proxyRoutingMode = .tun
@@ -13615,10 +13982,10 @@ private final class ScriptedRuntimeStreamController: MihomoAPIControlling, @unch
 }
 
 private actor RecordingMihomoController: MihomoAPIControlling {
-  private let proxyGroupsResponses: [[ProxyGroup]]
+  private var proxyGroupsResponses: [[ProxyGroup]]
   private let proxyProvidersResponse: [ProxyProvider]
   private let ruleProvidersResponse: [RuleProvider]
-  private let connectionsResponse: [ConnectionSnapshot]
+  private var connectionsResponse: [ConnectionSnapshot]
   private let testDelayResults: [Int]
   private let testDelayFailureMessages: [String?]
   private let modeUpdateDelayNanoseconds: UInt64
@@ -13643,6 +14010,7 @@ private actor RecordingMihomoController: MihomoAPIControlling {
   private var modeUpdates: [RunMode] = []
   private var proxySelections: [String] = []
   private var proxySelectionAttempts = 0
+  private var nextSelectionAction: (@MainActor @Sendable () async throws -> Void)?
   private var proxyGroupsRequests = 0
   private var delayRequests: [String] = []
   private var delayRequestURLValues: [URL] = []
@@ -13848,6 +14216,10 @@ private actor RecordingMihomoController: MihomoAPIControlling {
     return proxyGroupsResponses[responseIndex]
   }
 
+  func setProxyGroupsResponse(_ groups: [ProxyGroup]) {
+    proxyGroupsResponses = [groups]
+  }
+
   func structuredProxyProviders() async throws -> [ProxyProvider] {
     proxyProvidersResponse
   }
@@ -13868,10 +14240,18 @@ private actor RecordingMihomoController: MihomoAPIControlling {
     let index = proxySelectionAttempts
     proxySelectionAttempts += 1
     try await sleepIfNeeded(delay(at: index, in: selectProxyDelaysNanoseconds))
+    if let action = nextSelectionAction {
+      nextSelectionAction = nil
+      try await action()
+    }
     if let selectProxyFailureMessage {
       throw AppError.helperResponse(selectProxyFailureMessage)
     }
     proxySelections.append("\(group):\(proxy)")
+  }
+
+  func onNextSelection(_ action: @escaping @MainActor @Sendable () async throws -> Void) {
+    nextSelectionAction = action
   }
 
   func testDelay(proxy: String, testURL: URL, timeout: Int) async throws -> Int {
@@ -14032,6 +14412,7 @@ private actor RecordingMihomoController: MihomoAPIControlling {
     if let closeConnectionFailureMessage {
       throw AppError.helperResponse(closeConnectionFailureMessage)
     }
+    connectionsResponse.removeAll { $0.id == id }
   }
 
   func closeAllConnections() async throws {

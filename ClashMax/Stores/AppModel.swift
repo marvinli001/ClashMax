@@ -16,6 +16,7 @@ private enum RuntimeStopPurpose {
   case userInitiated
   case safetyShutdown
   case settingsApplyRestart
+  case profileChange
   case termination
 
   var continuesAfterNetworkExtensionStopFailure: Bool {
@@ -33,7 +34,7 @@ private enum RuntimeStopPurpose {
   /// A start follows this stop without the user in between, so the ports the helper's Mihomo held
   /// are about to be bound again.
   var isFollowedByStart: Bool {
-    self == .settingsApplyRestart
+    self == .settingsApplyRestart || self == .profileChange
   }
 }
 
@@ -1087,15 +1088,18 @@ final class AppModel {
   // previously go stale because these were never `@Published`. Everything else
   // private in this section is machinery and carries `@ObservationIgnored`.
   private var apiClient: (any MihomoAPIControlling)?
-  @ObservationIgnored private var startTask: Task<Void, Never>?
+  @ObservationIgnored private var startTask: Task<Void, Error>?
   @ObservationIgnored private var startTaskID: UUID?
   private var lifecycleStopInFlight = false
-  @ObservationIgnored private var lifecycleStopTask: Task<Void, Never>?
+  @ObservationIgnored private var lifecycleStopTask: Task<RuntimeStopResult, Never>?
   @ObservationIgnored private var pendingStartAfterStop: Bool?
+  @ObservationIgnored private var profileActivationInterrupted = false
+  @ObservationIgnored private var profileCleanupRetryMode: ProfileActivationMode?
+  @ObservationIgnored private var deferredProfileLifecycleCommand: Task<Void, Never>?
   private var tunLaunchInFlight = false
   private var tunStartAwaitingHelperReply = false
   private var tunHelperStopUnconfirmed = false
-  @ObservationIgnored private var previewTask: Task<Void, Never>?
+  @ObservationIgnored private var previewTask: Task<Void, Error>?
   @ObservationIgnored private var previewRuntimeRequested = false
   @ObservationIgnored private var previewRuntimeOverrides: RuntimeOverrides?
   @ObservationIgnored private var stopTask: Task<RuntimeStopResult, Never>?
@@ -1133,7 +1137,12 @@ final class AppModel {
   @ObservationIgnored private var runtimeSettingsApplyTask: Task<Void, Never>?
   @ObservationIgnored private var runtimeSettingsApplyToken: UUID?
   @ObservationIgnored private var pendingRuntimeSettingsApplyReason: String?
-  @ObservationIgnored private var proxySelectionTasks: [ProxyGroup.ID: Task<Void, Never>] = [:]
+  private var runtimeProxyProfileID: Profile.ID?
+  @ObservationIgnored private var proxyContextID = UUID()
+  @ObservationIgnored private var proxySelectionRevision = 0
+  @ObservationIgnored private var pendingSelectionRestore: [String: String] = [:]
+  private let proxySelectionGate = AsyncOperationGate()
+  @ObservationIgnored private var proxySelectionTasks: [ProxyGroup.ID: Task<Void, Error>] = [:]
   @ObservationIgnored private var proxySelectionTokens: [ProxyGroup.ID: UUID] = [:]
   @ObservationIgnored private var providerHealthCheckTasks: [ProxyProvider.ID: Task<Void, Never>] = [:]
   @ObservationIgnored private var providerHealthCheckTokens: [ProxyProvider.ID: UUID] = [:]
@@ -1168,6 +1177,7 @@ final class AppModel {
   @ObservationIgnored private var runtimeSnippetMutationInFlight = false
   @ObservationIgnored private var runtimeSnippetMutationWaiters: [CheckedContinuation<Void, Never>] = []
   @ObservationIgnored private var networkExtensionDiagnosticsTask: Task<Void, Never>?
+  @ObservationIgnored private var tunDiagnosticsRevision: UInt64 = 0
   @ObservationIgnored private var tunDiagnosticsTask: Task<Void, Never>?
   @ObservationIgnored private var tunDiagnosticsSettleTask: Task<Void, Never>?
   @ObservationIgnored private var residualSystemProxyDisableTask: Task<Void, Never>?
@@ -1176,6 +1186,7 @@ final class AppModel {
   private let globalShortcutManager: GlobalShortcutManager
   private let backupRestoreService = BackupRestoreService()
   @ObservationIgnored private var providerSideLoadPreflightRunner: any ProviderSideLoadPreflightRunning = MihomoProviderSideLoadPreflightRunner()
+  private let runtimeClient: (RuntimeOverrides) throws -> any MihomoAPIControlling
   private let bundledCoreURLProvider: () throws -> URL
   static let publicIPRefreshInterval: TimeInterval = 300
   static let silentStartDefaultsKey = PersistedSettingsStore.silentStartDefaultsKey
@@ -1235,12 +1246,16 @@ final class AppModel {
     wiFiLocationAuthorization: WiFiLocationAuthorization? = nil,
     globalShortcutRegistrar: (any GlobalShortcutRegistering)? = nil,
     bundledCoreURLProvider: (() throws -> URL)? = nil,
-    providerSideLoadPreflightRunner: any ProviderSideLoadPreflightRunning = MihomoProviderSideLoadPreflightRunner()
+    providerSideLoadPreflightRunner: any ProviderSideLoadPreflightRunning = MihomoProviderSideLoadPreflightRunner(),
+    runtimeClient: @escaping (RuntimeOverrides) throws -> any MihomoAPIControlling = {
+      try MihomoAPIClient(baseURL: $0.endpoint.baseURL, secret: $0.secret)
+    }
   ) {
     self.isVisualFixture = isVisualFixture
     self.paths = paths
     self.externalDashboardSecretStore = externalDashboardSecretStore
     globalShortcutManager = GlobalShortcutManager(registrar: globalShortcutRegistrar ?? KeyboardShortcutsRegistrar())
+    self.runtimeClient = runtimeClient
     self.providerSideLoadPreflightRunner = providerSideLoadPreflightRunner
     self.bundledCoreURLProvider = bundledCoreURLProvider ?? Self.resolveBundledCoreURL
     self.profileStore = profileStore ?? ProfileStore(paths: paths)
@@ -1269,6 +1284,7 @@ final class AppModel {
       refreshInterval: Self.publicIPRefreshInterval
     )
     self.apiClient = apiClient
+    runtimeProxyProfileID = self.profileStore.activeProfileID
     systemProxy = SystemProxyCoordinator(
       controller: systemProxyController ?? SystemProxyController(snapshotDefaults: defaults),
       defaults: defaults
@@ -1310,19 +1326,20 @@ final class AppModel {
       },
       clearRuntimeProxyGroups: { [weak self] in
         self?.proxyGroups = []
-      },
-      shouldSyncRuntimeAfterProfileChange: { [weak self] in
-        guard let self else { return false }
-        return isRunning || startInFlight
+        self?.resetEffectiveRuntimeConfigPreview()
       },
       auditAfterUpdate: { [weak self] profileID, automatic in
         await self?.announceAuditAfterUpdate(profileID, automatic: automatic)
+      }
+    )
+    profileCoordinator.configureRuntimeHooks(
+      prepareProfileActivation: { [weak self] in
+        guard let self else { throw CancellationError() }
+        return try await prepareProfileActivation()
       },
-      restartRuntime: { [weak self] in
-        self?.restart()
-      },
-      stopRuntime: { [weak self] in
-        self?.stop()
+      startProfileRuntime: { [weak self] mode in
+        guard let self else { throw CancellationError() }
+        try await startProfileRuntime(mode)
       }
     )
     proxyDelayTests.configureHooks(ProxyDelayTestCoordinator.Hooks(
@@ -1346,7 +1363,16 @@ final class AppModel {
       self?.installGlobalShortcuts(settings)
     }
     proxyPreview.onProfilePreviewGroupsChange = { [weak self] groups in
-      self?.schedulePreviewRuntimeStartIfReady(profilePreviewGroups: groups)
+      guard let self, profileCoordinator.activatingProfileID == nil else { return }
+      schedulePreviewRuntimeStartIfReady(profilePreviewGroups: groups)
+    }
+    self.profileStore.onActiveProfileChange = { [weak self] profileID in
+      guard let self else { return }
+      invalidateProxySelectionContext()
+      proxyGroups = []
+      proxyProviders = []
+      proxyPreview.refreshPreview(for: nil)
+      proxyPreview.loadSelections(for: profileID)
     }
     self.profileStore.onProfilesChange = { [weak self] profiles in
       Task { [weak self] in
@@ -1465,49 +1491,51 @@ final class AppModel {
   func addManualProxyProfile(
     endpoint: OutboundProxyEndpoint,
     password: String?,
-    profileName: String = ""
+    profileName: String = "",
+    onImported: ((Profile) -> Void)? = nil
   ) async -> Bool {
     do {
-      let endpointSnapshot = try await outboundProxyEndpointStore.rollbackSnapshot(
-        additionalAffectedEndpointIDs: [endpoint.id]
-      )
-      let profileSnapshot = try await profileStore.rollbackSnapshot()
-      do {
-        try await outboundProxyEndpointStore.add(endpoint, password: password)
-        let profile = try await profileStore.addManualProxyProfile(
-          name: profileName,
-          endpointID: endpoint.id
+      _ = try await profileCoordinator.importProfile { [self] in
+        let endpointSnapshot = try await outboundProxyEndpointStore.rollbackSnapshot(
+          additionalAffectedEndpointIDs: [endpoint.id]
         )
-        var preflightOverrides = overrides
-        preflightOverrides.tunEnabled = proxyRoutingMode == .tun
-        preflightOverrides.tunSettings = tunSettings
-        let runtimeOptions = try await resolvedRuntimeConfigOptions(
-          for: profile,
-          baseOptions: currentRoutingRuntimeConfigOptions()
-        )
-        try await preflightEffectiveRuntimeConfig(
-          profile: profile,
-          overrides: preflightOverrides,
-          runtimeOptions: runtimeOptions
-        )
-      } catch {
-        let operationError = error
+        let profileSnapshot = try await profileStore.rollbackSnapshot()
         do {
-          try await profileStore.restoreRollbackSnapshot(profileSnapshot)
-          try await outboundProxyEndpointStore.restoreRollbackSnapshot(endpointSnapshot)
-        } catch {
-          appendAppLog(
-            level: "error",
-            message: "Manual proxy creation rollback failed."
+          try await outboundProxyEndpointStore.add(endpoint, password: password)
+          let profile = try await profileStore.addManualProxyProfile(
+            name: profileName,
+            endpointID: endpoint.id,
+            activate: false
           )
+          var preflightOverrides = overrides
+          preflightOverrides.tunEnabled = proxyRoutingMode == .tun
+          preflightOverrides.tunSettings = tunSettings
+          let runtimeOptions = try await resolvedRuntimeConfigOptions(
+            for: profile,
+            baseOptions: currentRoutingRuntimeConfigOptions()
+          )
+          try await preflightEffectiveRuntimeConfig(
+            profile: profile,
+            overrides: preflightOverrides,
+            runtimeOptions: runtimeOptions
+          )
+          await refreshOutboundProxyEndpoints()
+          onImported?(profile)
+          return profile
+        } catch {
+          let operationError = error
+          do {
+            try await profileStore.restoreRollbackSnapshot(profileSnapshot)
+            try await outboundProxyEndpointStore.restoreRollbackSnapshot(endpointSnapshot)
+          } catch {
+            appendAppLog(
+              level: "error",
+              message: "Manual proxy creation rollback failed."
+            )
+          }
+          throw operationError
         }
-        throw operationError
       }
-      await refreshOutboundProxyEndpoints()
-      await refreshProfilePreviewAndWait()
-      loadPreviewSelectionsForActiveProfile()
-      resetEffectiveRuntimeConfigPreview()
-      restartPreviewRuntimeIfNeeded(reason: "manual proxy import")
       lastError = nil
       return true
     } catch {
@@ -1895,12 +1923,16 @@ final class AppModel {
   }
 
   var visibleProxyGroups: [ProxyGroup] {
-    if previewRuntimeActive, proxyGroups.isEmpty, !profilePreviewGroups.isEmpty {
-      return mergedPreviewSelections(into: profilePreviewGroups)
-    }
     if isCoreRunning {
-      let ordered = ProxyGroupProfileOrdering.ordered(proxyGroups, matching: profilePreviewGroups)
-      return mergedPreviewSelections(into: ordered)
+      guard runtimeProxyProfileID == profileStore.activeProfileID else { return [] }
+      if previewRuntimeActive, proxyGroups.isEmpty {
+        return profilePreviewGroups.map { group in
+          var group = group
+          group.selected = nil
+          return group
+        }
+      }
+      return ProxyGroupProfileOrdering.ordered(proxyGroups, matching: profilePreviewGroups)
     }
     return mergedPreviewSelections(into: profilePreviewGroups)
   }
@@ -1923,7 +1955,7 @@ final class AppModel {
   }
 
   var canControlRuntimeProxies: Bool {
-    isCoreRunning && apiClient != nil
+    isCoreRunning && apiClient != nil && runtimeProxyProfileID == profileStore.activeProfileID
   }
 
   var isProxyDelayBatchRunning: Bool {
@@ -1987,7 +2019,7 @@ final class AppModel {
     let resolvedGroups = ProxySearchPipeline.run(proxySearchInput(searchText: "")).unfilteredGroups
     let selectableGroups = DashboardProxySelectionState.selectableGroups(from: resolvedGroups)
     let currentGroup = DashboardProxySelectionState.resolvedGroup(from: selectableGroups, preferredName: nil)
-    let currentNode = currentGroup.flatMap(DashboardProxySelectionState.currentNode)
+    let currentNode = currentGroup.flatMap { DashboardProxySelectionState.currentNode(in: $0, isCoreRunning: isCoreRunning) }
     let hasMissingSelection = currentGroup.map(DashboardProxySelectionState.hasMissingSelection) ?? false
     let proxyEffect = proxyEffectDiagnostics(
       currentGroup: currentGroup,
@@ -2232,10 +2264,9 @@ final class AppModel {
       guard let self else { return }
       do {
         let profile = try await profileCoordinator.importLocalProfile(from: url)
-        restartPreviewRuntimeIfNeeded(reason: "profile import")
         lastError = nil
         // Roadmap C1: every import ends on its audit report.
-        if await auditProfile(profile.id, trigger: .imported) != nil {
+        if await auditProfile(profile.id, trigger: .imported) != nil, profileCoordinator.confirmedProfileID == profile.id {
           presentAuditReport(for: profile.id)
         }
       } catch {
@@ -2320,7 +2351,7 @@ final class AppModel {
         providerFileURL: providerFileURL,
         paths: paths,
         overrides: overrides,
-        selectionOverrides: previewSelections,
+        selectionOverrides: proxyPreview.storedSelections(for: targetProfile.id),
         runtimeSnippets: runtimeSnippetLibrary.snippets(applyingTo: targetProfile.id),
         runtimeOptions: resolvedRuntimeConfigOptions(
           for: targetProfile,
@@ -2508,7 +2539,8 @@ final class AppModel {
     providerOptions: SubscriptionProviderOptions = .default,
     updatePolicy: SubscriptionUpdatePolicy = .default,
     upstreamEndpointID: UUID? = nil,
-    session: URLSession = .shared
+    session: URLSession = .shared,
+    onImported: ((Profile) -> Void)? = nil
   ) async -> Bool {
     let trimmedURLString = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
     guard let resolution = SubscriptionURLResolver.resolve(rawInput: trimmedURLString) else {
@@ -2543,14 +2575,14 @@ final class AppModel {
         upstreamEndpointID: upstreamEndpointID,
         session: session,
         fetchOptions: fetchOptions,
-        preflightValidator: subscriptionPreflightValidator(fixedUpstreamEndpoint: resolvedUpstream)
+        preflightValidator: subscriptionPreflightValidator(fixedUpstreamEndpoint: resolvedUpstream),
+        onImported: onImported
       ) else {
         return false
       }
-      restartPreviewRuntimeIfNeeded(reason: "subscription import")
       // Roadmap C1: every import ends on its audit report, which is also where a subscription's
       // network-reachable listeners are asked about (C3) instead of being started silently.
-      if await auditProfile(profile.id, trigger: .imported) != nil {
+      if await auditProfile(profile.id, trigger: .imported) != nil, profileCoordinator.confirmedProfileID == profile.id {
         presentAuditReport(for: profile.id)
       }
       return true
@@ -3455,7 +3487,6 @@ final class AppModel {
       guard let self else { return }
       do {
         try await profileCoordinator.deleteActiveProfile()
-        restartPreviewRuntimeIfNeeded(reason: "active profile deletion")
         lastError = nil
       } catch {
         profileCoordinator.clearMessage()
@@ -3475,7 +3506,6 @@ final class AppModel {
     do {
       try await profileCoordinator.deleteProfile(profile)
       resetEffectiveRuntimeConfigPreviewIfNeeded(invalidatedProfileID: profile.id)
-      restartPreviewRuntimeIfNeeded(reason: "profile deletion")
       lastError = nil
       return true
     } catch {
@@ -3494,9 +3524,8 @@ final class AppModel {
   @discardableResult
   func selectProfileAsync(_ profile: Profile) async -> Bool {
     do {
-      guard try await profileCoordinator.selectProfile(profile) else { return false }
-      resetEffectiveRuntimeConfigPreview()
-      restartPreviewRuntimeIfNeeded(reason: "profile selection")
+      let result = try await profileCoordinator.selectProfile(profile)
+      guard result != .alreadyActive else { return false }
       lastError = nil
       return true
     } catch {
@@ -3569,8 +3598,7 @@ final class AppModel {
     }
     if try await restartForChangedProcessRoutes(materialization, reason: logMessage) { return }
     let runtimeConfig = materialization.runtimeConfigURL
-    try await apiClient.reloadConfig(path: runtimeConfig.path, force: true)
-    activateRuntimeArtifacts(materialization, coreLaunched: false)
+    try await reloadRuntimeConfig(materialization, using: apiClient)
     appendAppLog(level: "info", message: "\(logMessage) \(runtimeConfig.path).")
     reloadRuntimeData()
   }
@@ -3608,12 +3636,111 @@ final class AppModel {
     )
   }
 
+  private func prepareProfileActivation() async throws -> ProfileActivationMode {
+    guard !isVisualFixture else { return .stopped }
+    profileActivationInterrupted = false
+    if let lifecycleStopTask {
+      try await checkStartCleanup(lifecycleStopTask.value, cause: nil)
+    } else if let stopTask {
+      try await checkStartCleanup(stopTask.value, cause: nil)
+    }
+    guard !profileActivationInterrupted, !lifecycleStopInFlight else { throw CancellationError() }
+
+    let wasPreview = previewRuntimeActive
+    if let previewTask {
+      cancelPendingPreviewRuntimeStart()
+      if case let .failure(error) = await previewTask.result, case AppError.coreStopFailed = error {
+        throw error
+      }
+    }
+    let hasLiveRuntime = isRunning || startTask != nil || startInFlight || tunHelperStopUnconfirmed
+      || tunHelperPID != nil || runtimeOwner == .networkExtension || networkExtensionController.vpnStatus.isActive
+    let mode = profileCleanupRetryMode ?? (hasLiveRuntime ? .running : (wasPreview || previewRuntimeActive ? .preview : .stopped))
+    guard !profileActivationInterrupted else { throw CancellationError() }
+    switch mode {
+    case .stopped where profileCleanupRetryMode == nil:
+      break
+    case .running, .stopped:
+      clearNetworkPolicyRestoreSnapshotForUserChange()
+      beginLifecycleStop(restartAfterStop: nil, purpose: .profileChange)
+      guard let lifecycleStopTask else { throw CancellationError() }
+      let result = await lifecycleStopTask.value
+      if !result.succeeded, !profileActivationInterrupted { profileCleanupRetryMode = mode }
+      try checkStartCleanup(result, cause: nil)
+    case .preview:
+      let result = if profileCleanupRetryMode != nil, !previewRuntimeActive {
+        await stopRuntimeCoordinated(.profileChange)
+      } else {
+        await leavePreviewRuntimeResult()
+      }
+      if !result.succeeded, !profileActivationInterrupted { profileCleanupRetryMode = mode }
+      try checkStartCleanup(result, cause: nil)
+    }
+    profileCleanupRetryMode = nil
+    guard !profileActivationInterrupted else { throw CancellationError() }
+    return mode
+  }
+
+  private func startProfileRuntime(_ mode: ProfileActivationMode) async throws {
+    guard !profileActivationInterrupted else { throw CancellationError() }
+    do {
+      switch mode {
+      case .stopped:
+        schedulePreviewRuntimeStartIfReady()
+      case .running:
+        try await launchStartTask().value
+        guard isRunning else {
+          try await cleanUpFailedStart()
+          throw AppError.coreNotReady("Mihomo stopped during profile activation.")
+        }
+      case .preview:
+        guard previewRuntimeRequested else { throw CancellationError() }
+        let task = Task { try await self.startPreviewRuntime() }
+        previewTask = task
+        try await task.value
+      }
+      guard !profileActivationInterrupted else { throw CancellationError() }
+    } catch {
+      if let lifecycleStopTask {
+        let result = await lifecycleStopTask.value
+        if !result.succeeded, !profileActivationInterrupted { profileCleanupRetryMode = mode }
+        try checkStartCleanup(result, cause: nil)
+      }
+      if case AppError.coreStopFailed = error {
+        if !profileActivationInterrupted { profileCleanupRetryMode = mode }
+        throw error
+      }
+      if profileActivationInterrupted { throw CancellationError() }
+      throw error
+    }
+  }
+
+  private func discardProfileRestartIntent() {
+    profileActivationInterrupted = true
+    deferredProfileLifecycleCommand?.cancel()
+    if profileCleanupRetryMode != nil || profileCoordinator.activatingProfileID != nil {
+      profileCleanupRetryMode = .stopped
+    }
+  }
+
+  private func deferDuringProfileActivation(_ command: @escaping @MainActor () -> Void) -> Bool {
+    guard profileCoordinator.activatingProfileID != nil else { return false }
+    deferredProfileLifecycleCommand?.cancel()
+    deferredProfileLifecycleCommand = Task { @MainActor in
+      await profileCoordinator.waitForProfileChanges()
+      guard !Task.isCancelled else { return }
+      command()
+    }
+    return true
+  }
+
   func start() {
-    guard !isVisualFixture else { return }
+    guard !isVisualFixture, !deferDuringProfileActivation({ self.start() }) else { return }
     start(userInitiated: true)
   }
 
   private func startFromNetworkPolicy() {
+    guard !deferDuringProfileActivation({ self.startFromNetworkPolicy() }) else { return }
     start(userInitiated: false)
   }
 
@@ -3627,6 +3754,7 @@ final class AppModel {
       || tunStartAwaitingHelperReply
       || tunHelperStopUnconfirmed
       || tunHelperPID != nil
+      || profileCleanupRetryMode != nil
     {
       pendingStartAfterStop = userInitiated
       if !lifecycleStopInFlight {
@@ -3651,20 +3779,27 @@ final class AppModel {
       }
       return
     }
+    _ = launchStartTask()
+  }
+
+  private func launchStartTask() -> Task<Void, Error> {
+    let pendingPreview = previewTask
     cancelPendingPreviewRuntimeStart()
     let taskID = UUID()
     startTaskID = taskID
-    startTask = Task { [weak self] in
-      await Task.yield()
+    let task = Task { @MainActor [weak self] in
+      _ = await pendingPreview?.result
       guard let self,
             startTaskID == taskID,
-            !Task.isCancelled else { return }
-      await performStart(taskID: taskID)
+            !Task.isCancelled else { throw CancellationError() }
+      try await performStart(taskID: taskID)
     }
+    startTask = task
+    return task
   }
 
-  private func performStart(taskID: UUID) async {
-    guard startTaskID == taskID else { return }
+  private func performStart(taskID: UUID) async throws {
+    guard startTaskID == taskID else { throw CancellationError() }
     let profileID = profileStore.activeProfileID
     startValidationFailure = nil
     var completedSuccessfully = false
@@ -3688,25 +3823,33 @@ final class AppModel {
         try await runStartSequence(startRequestID: taskID)
       }
       completedSuccessfully = true
+      profileCleanupRetryMode = nil
+      profileCoordinator.confirmSelectionIfIdle()
     } catch is CancellationError {
       if !lifecycleStopInFlight {
-        await handleStopResult(stopRuntimeCoordinated())
+        try await cleanUpFailedStart()
       }
+      throw CancellationError()
     } catch AppStartupAbort.waitingForTunHelper {
-      guard startTaskID == taskID, !lifecycleStopInFlight else { return }
-      await handleStopResult(stopRuntimeCoordinated())
+      guard startTaskID == taskID, !lifecycleStopInFlight else { throw CancellationError() }
+      try await cleanUpFailedStart()
+      throw AppError.helperResponse(tunHelperPreparationState.message)
     } catch let error as OperationTimedOutError {
-      guard startTaskID == taskID, !lifecycleStopInFlight else { return }
+      guard startTaskID == taskID, !lifecycleStopInFlight else { throw CancellationError() }
       publishStartupDiagnostics(level: "error")
       let helperOwnedCore = helperMayHoldCoreOutput
-      await handleStopResult(stopRuntimeCoordinated())
+      let cleanup = await stopRuntimeCoordinated()
+      handleStopResult(cleanup)
       let diagnostics = await startFailureDiagnostics(helperOwnedCore: helperOwnedCore)
       lastError = "ClashMax could not start within \(Int(error.seconds))s.\(diagnostics.isEmpty ? "" : "\n\(diagnostics)")"
+      try checkStartCleanup(cleanup, cause: lastError ?? error.localizedDescription)
+      throw AppError.coreNotReady(lastError ?? error.localizedDescription)
     } catch {
-      guard startTaskID == taskID, !lifecycleStopInFlight else { return }
+      guard startTaskID == taskID, !lifecycleStopInFlight else { throw CancellationError() }
       publishStartupDiagnostics(level: "error")
       let helperOwnedCore = helperMayHoldCoreOutput
-      await handleStopResult(stopRuntimeCoordinated())
+      let cleanup = await stopRuntimeCoordinated()
+      handleStopResult(cleanup)
       let message = UserFacingError.message(for: error)
       if let profileID, let error = error as? AppError {
         switch error {
@@ -3725,6 +3868,21 @@ final class AppModel {
         diagnostics.isEmpty ? message : "\(message)\n\(diagnostics)",
         details: UserFacingError.details(for: error)
       )
+      try checkStartCleanup(cleanup, cause: message)
+      throw error
+    }
+  }
+
+  private func cleanUpFailedStart() async throws {
+    let cleanup = await stopRuntimeCoordinated()
+    handleStopResult(cleanup)
+    try checkStartCleanup(cleanup, cause: nil)
+  }
+
+  private func checkStartCleanup(_ result: RuntimeStopResult, cause: String?) throws {
+    if let message = result.userFacingMessage {
+      let failure = [cause, message].compactMap(\.self).joined(separator: "\n")
+      throw AppError.coreStopFailed(failure)
     }
   }
 
@@ -3846,14 +4004,13 @@ final class AppModel {
     let materialization = try await generateRuntimeConfig(
       for: profile,
       overrides: startSnapshot.overrides,
-      selections: previewSelections,
       options: runtimeConfigOptions
     )
     let runtimeConfig = materialization.runtimeConfigURL
     let coreURL = try bundledCoreURL()
     appendAppLog(level: "info", message: "Runtime config path: \(runtimeConfig.path)")
     appendAppLog(level: "info", message: "Mihomo core path: \(coreURL.path)")
-    let client = try MihomoAPIClient(baseURL: startSnapshot.overrides.endpoint.baseURL, secret: startSnapshot.overrides.secret)
+    let client = try runtimeClient(startSnapshot.overrides)
     apiClient = client
     try checkStartRequest(startRequestID)
 
@@ -3968,7 +4125,6 @@ final class AppModel {
     recordAppliedRuntimeSettingsSnapshot(startSnapshot)
     runtimeSettingsApplyState = .idle
     startStreams(client: client, logLevel: startSnapshot.overrides.logLevel)
-    reloadRuntimeData(clearAfterConfirmation: !previewSelections.isEmpty)
     // Forced: whatever the card showed before this start was measured through a different path.
     refreshPublicIPInfo(force: true)
   }
@@ -4079,6 +4235,7 @@ final class AppModel {
 
   func stop() {
     guard !isVisualFixture else { return }
+    discardProfileRestartIntent()
     clearNetworkPolicyRestoreSnapshotForUserChange()
     pendingStartAfterStop = nil
     guard !lifecycleStopInFlight else { return }
@@ -4091,6 +4248,7 @@ final class AppModel {
   }
 
   private func restart(preserveNetworkPolicyRestoreSnapshot: Bool) {
+    guard !deferDuringProfileActivation({ self.restart(preserveNetworkPolicyRestoreSnapshot: preserveNetworkPolicyRestoreSnapshot) }) else { return }
     if !preserveNetworkPolicyRestoreSnapshot {
       clearNetworkPolicyRestoreSnapshotForUserChange()
     }
@@ -4100,7 +4258,7 @@ final class AppModel {
     beginLifecycleStop(restartAfterStop: userInitiatedStart)
   }
 
-  private func beginLifecycleStop(restartAfterStop: Bool?) {
+  private func beginLifecycleStop(restartAfterStop: Bool?, purpose: RuntimeStopPurpose = .userInitiated) {
     pendingStartAfterStop = restartAfterStop
     guard !lifecycleStopInFlight else { return }
     lifecycleStopInFlight = true
@@ -4110,25 +4268,28 @@ final class AppModel {
     startTask = nil
     startTaskID = nil
     startInFlight = false
+    let activePreviewTask = previewTask
     cancelPendingPreviewRuntimeStart()
 
     lifecycleStopTask = Task { @MainActor [weak self] in
-      guard let self else { return }
+      guard let self else { return .success }
       // Wait for a cancelled start to finish its own cleanup before issuing a
       // second stop. Mutating helper XPC requests retain their reply briefly,
       // so this also orders Stop after an already-delivered TUN start.
-      await activeStartTask?.value
-      let result = await stopRuntimeCoordinated()
+      _ = await activeStartTask?.result
+      _ = await activePreviewTask?.result
+      let result = await stopRuntimeCoordinated(purpose)
       handleStopResult(result)
       lifecycleStopInFlight = false
       lifecycleStopTask = nil
       guard result.succeeded else {
         pendingStartAfterStop = nil
-        return
+        return result
       }
-      guard let queuedStart = pendingStartAfterStop else { return }
+      guard let queuedStart = pendingStartAfterStop else { return result }
       pendingStartAfterStop = nil
       start(userInitiated: queuedStart)
+      return result
     }
   }
 
@@ -4462,8 +4623,7 @@ final class AppModel {
     let materialization = try await materializeNonTunRuntimeConfig(target)
     if try await restartForChangedProcessRoutes(materialization, reason: reason) { return }
     let runtimeConfig = materialization.runtimeConfigURL
-    try await currentClient.reloadConfig(path: runtimeConfig.path, force: true)
-    activateRuntimeArtifacts(materialization, coreLaunched: false)
+    try await reloadRuntimeConfig(materialization, using: currentClient)
     recordAppliedRuntimeSettingsSnapshot(target)
     appendAppLog(level: "info", message: "\(reason): Mihomo reloaded \(runtimeConfig.path).")
 
@@ -4502,7 +4662,6 @@ final class AppModel {
     }
 
     startStreams(client: clientForRuntime, logLevel: target.overrides.logLevel)
-    reloadRuntimeData()
   }
 
   private func restartForChangedProcessRoutes(_ materialization: RuntimeConfigMaterializationResult, reason: String) async throws -> Bool {
@@ -4621,8 +4780,8 @@ final class AppModel {
     let materialization = try await materializeNonTunRuntimeConfig()
     if try await restartForChangedProcessRoutes(materialization, reason: "IPv6 settings") { return }
     let runtimeConfig = materialization.runtimeConfigURL
-    try await apiClient.reloadConfig(path: runtimeConfig.path, force: true)
-    activateRuntimeArtifacts(materialization, coreLaunched: false)
+    try await reloadRuntimeConfig(materialization, using: apiClient)
+    reloadRuntimeData()
     appendAppLog(level: "info", message: "IPv6 setting updated: Mihomo reloaded \(runtimeConfig.path).")
   }
 
@@ -4657,7 +4816,6 @@ final class AppModel {
     return try await generateRuntimeConfig(
       for: profile,
       overrides: runtimeOverrides,
-      selections: previewSelections,
       options: options
     )
   }
@@ -4685,8 +4843,7 @@ final class AppModel {
   ) async throws -> RuntimeConfigMaterializationResult {
     try await generateRuntimeConfig(
       for: profile,
-      overrides: previewOverrides,
-      selections: previewSelections
+      overrides: previewOverrides
     )
   }
 
@@ -4704,8 +4861,7 @@ final class AppModel {
       overrides: previewOverrides
     )
     let runtimeConfig = materialization.runtimeConfigURL
-    try await apiClient.reloadConfig(path: runtimeConfig.path, force: true)
-    activateRuntimeArtifacts(materialization, coreLaunched: false)
+    try await reloadRuntimeConfig(materialization, using: apiClient)
     appendAppLog(level: "debug", message: "\(logMessage) preview runtime reloaded \(runtimeConfig.path).")
     reloadRuntimeData()
   }
@@ -5409,13 +5565,17 @@ final class AppModel {
     settings.repairLaunchAtLoginRegistrationIfNeeded()
   }
 
-  func reloadRuntimeData(clearAfterConfirmation: Bool = false) {
+  private func cancelRuntimeReload() {
+    runtimeReloadTask?.cancel()
+    runtimeReloadTask = nil
+    runtimeReloadToken = nil
+    runtimeReloadPending = false
+    runtimeDataLoading = false
+  }
+
+  func reloadRuntimeData() {
     guard isCoreRunning, let apiClient else {
-      runtimeReloadTask?.cancel()
-      runtimeReloadTask = nil
-      runtimeReloadToken = nil
-      runtimeReloadPending = false
-      runtimeDataLoading = false
+      cancelRuntimeReload()
       proxyGroups = []
       proxyProviders = []
       ruleProviders = []
@@ -5424,29 +5584,25 @@ final class AppModel {
       refreshProfilePreview()
       return
     }
+    guard runtimeProxyProfileID == profileStore.activeProfileID else { return }
     if runtimeReloadTask != nil {
-      guard clearAfterConfirmation else {
-        runtimeReloadPending = true
-        return
-      }
-      runtimeReloadPending = false
-      runtimeReloadTask?.cancel()
-      runtimeReloadTask = nil
-      runtimeReloadToken = nil
+      runtimeReloadPending = true
+      return
     }
-    startRuntimeReload(apiClient: apiClient, clearAfterConfirmation: clearAfterConfirmation)
+    startRuntimeReload(apiClient: apiClient)
   }
 
-  private func startRuntimeReload(apiClient: any MihomoAPIControlling, clearAfterConfirmation: Bool) {
+  private func startRuntimeReload(apiClient: any MihomoAPIControlling, previewGroupsOnly: Bool = false) {
     let token = UUID()
-    let analyticsProfileID = profileStore.activeProfileID
+    let context = proxyContextID
+    let analyticsProfileID = runtimeProxyProfileID
     runtimeReloadToken = token
     runtimeDataLoading = true
     runtimeReloadTask = Task { @MainActor [weak self] in
       guard let self else { return }
       defer {
         if self.runtimeReloadToken == token {
-          let shouldRunTrailing = self.runtimeReloadPending && self.isCoreRunning && self.apiClient != nil
+          let shouldRunTrailing = self.runtimeReloadPending && self.canControlRuntimeProxies
           self.runtimeReloadTask = nil
           self.runtimeReloadToken = nil
           self.runtimeReloadPending = false
@@ -5460,7 +5616,8 @@ final class AppModel {
       do {
         let knownDelayStates = proxyDelayStateMap(from: proxyGroups)
         let cachedRuntimeGroups = proxyGroups
-        let runtimeGroups = try await apiClient.proxyGroups()
+        let selectionRevision = proxySelectionRevision
+        var runtimeGroups = try await apiClient.proxyGroups()
         guard runtimeReloadToken == token, !Task.isCancelled else { return }
         let refreshedProviders: [ProxyProvider]
         let didRefreshProviders: Bool
@@ -5472,7 +5629,25 @@ final class AppModel {
           didRefreshProviders = false
         }
         guard runtimeReloadToken == token, !Task.isCancelled else { return }
-        proxyProviders = providersPreservingKnownDelayStates(refreshedProviders)
+        if context == proxyContextID {
+          if !pendingSelectionRestore.isEmpty {
+            runtimeGroups = try await restorePendingProxySelections(
+              in: runtimeGroups, providers: refreshedProviders, client: apiClient, context: context
+            )
+          }
+          guard context == proxyContextID, runtimeReloadToken == token, !Task.isCancelled else { return }
+          proxyProviders = providersPreservingKnownDelayStates(refreshedProviders)
+          if proxySelectionRevision == selectionRevision {
+            proxyGroups = enrichProxyGroupsWithKnownEndpoints(
+              runtimeGroups,
+              providers: refreshedProviders,
+              cachedRuntimeGroups: cachedRuntimeGroups
+            ).preservingKnownDelayStates(knownDelayStates, profileID: analyticsProfileID)
+          } else {
+            runtimeReloadPending = true
+          }
+        }
+        guard !previewGroupsOnly else { return }
         let refreshedRuleProviders: [RuleProvider]
         let didRefreshRuleProviders: Bool
         do {
@@ -5483,40 +5658,28 @@ final class AppModel {
           didRefreshRuleProviders = false
         }
         guard runtimeReloadToken == token, !Task.isCancelled else { return }
-        ruleProviders = refreshedRuleProviders
         providerAnalytics.recordSnapshots(
           profileID: analyticsProfileID,
           proxyProviders: didRefreshProviders ? refreshedProviders : nil,
           ruleProviders: didRefreshRuleProviders ? refreshedRuleProviders : nil
         )
-        proxyGroups = enrichProxyGroupsWithKnownEndpoints(
-          runtimeGroups,
-          providers: refreshedProviders,
-          cachedRuntimeGroups: cachedRuntimeGroups
-        ).preservingKnownDelayStates(knownDelayStates, profileID: profileStore.activeProfileID)
-        rules = try await apiClient.rules()
-        guard runtimeReloadToken == token, !Task.isCancelled else { return }
+        guard context == proxyContextID else { return }
+        ruleProviders = refreshedRuleProviders
+        let refreshedRules = try await apiClient.rules()
+        guard context == proxyContextID, runtimeReloadToken == token, !Task.isCancelled else { return }
+        rules = refreshedRules
         let connectionRevision = connectionReportRevision
         let connectionsReport = try await apiClient.connections()
-        guard runtimeReloadToken == token, !Task.isCancelled else { return }
+        guard context == proxyContextID, runtimeReloadToken == token, !Task.isCancelled else { return }
         if connectionReportRevision == connectionRevision {
           connections = connectionsReport.connections
           runtimeData.recordTrafficTotals(connectionsReport.totals)
         }
-        if clearAfterConfirmation, let activeID = profileStore.activeProfileID {
-          let confirmed = previewSelections.allSatisfy { groupName, nodeName in
-            proxyGroups.first(where: { $0.name == groupName })?.selected == nodeName
-          }
-          if confirmed {
-            previewSelections = [:]
-            saveCurrentPreviewSelections(forProfileID: activeID)
-          }
-        }
       } catch is CancellationError {
         return
       } catch {
-        guard runtimeReloadToken == token else { return }
-        lastError = UserFacingError.message(for: error)
+        guard context == proxyContextID, runtimeReloadToken == token else { return }
+        if !previewGroupsOnly { lastError = UserFacingError.message(for: error) }
       }
     }
   }
@@ -5537,42 +5700,18 @@ final class AppModel {
     includeExternal: Bool = true,
     runtimeOverrides: RuntimeOverrides? = nil
   ) {
-    tunDiagnosticsTask?.cancel()
     guard runtimeOwner == .tunnel || tunEnabled || tunnelCoreRunning else {
-      clearTunDiagnostics()
-      tunDiagnosticsTask = nil
+      stopTunDiagnostics(clear: true)
       return
     }
-
+    stopTunDiagnostics(clear: false)
     refreshActiveTunDNSMode()
-    let runtimeOverrides = runtimeOverrides ?? currentRuntimeOverrides
-    let api = runtimeOverrides.endpoint
-    let settings = runtimeOverrides.tunSettings
-    let dnsState = tunSystemDNSState
-    let helperClient = helperClient
-    let inspector = tunRuntimeInspector
-    let servedPorts: Set<Int> = [runtimeOverrides.mixedPort]
+    let revision = tunDiagnosticsRevision
+    let overrides = runtimeOverrides ?? currentRuntimeOverrides
     tunDiagnosticsTask = Task { @MainActor [weak self] in
-      let helperStatus = await self?.liveTunHelperStatus(using: helperClient)
-        ?? (pid: Int?.none, message: String?.none)
-      guard !Task.isCancelled else { return }
-      self?.tunHelperPID = helperStatus.pid
-      let systemProxyState = await self?.sampleLocalSystemProxyState(servedPorts: servedPorts) ?? .notSampled
-      guard !Task.isCancelled else { return }
-      let configuration = TunRuntimeInspectionConfiguration(
-        api: api,
-        tunSettings: settings,
-        helperPID: helperStatus.pid,
-        helperStatusMessage: helperStatus.message,
-        systemDNSState: dnsState,
-        systemProxyState: systemProxyState,
-        servedLocalProxyPorts: servedPorts,
-        includeExternal: includeExternal
-      )
-      let snapshot = await inspector.inspect(configuration)
-      guard !Task.isCancelled, let self else { return }
-      tunDiagnostics = snapshot
-      tunDiagnosticsTask = nil
+      guard let self else { return }
+      _ = await sampleTunDiagnostics(includeExternal: includeExternal, overrides: overrides, revision: revision)
+      if revision == tunDiagnosticsRevision { tunDiagnosticsTask = nil }
     }
   }
 
@@ -5583,14 +5722,16 @@ final class AppModel {
   /// the user pressed refresh. Only a snapshot that reported an issue is worth the second pass.
   private func scheduleTunDiagnosticsSettlePass(runtimeOverrides: RuntimeOverrides) {
     tunDiagnosticsSettleTask?.cancel()
+    let firstPass = tunDiagnosticsTask
     tunDiagnosticsSettleTask = Task { @MainActor [weak self] in
       try? await Task.sleep(nanoseconds: 6_000_000_000)
+      await firstPass?.value
       guard !Task.isCancelled, let self else { return }
       tunDiagnosticsSettleTask = nil
       guard runtimeOwner == .tunnel || tunEnabled || tunnelCoreRunning else { return }
       guard tunDiagnosticsTask == nil else { return }
       guard tunDiagnostics.overallStatus == .warn || tunDiagnostics.overallStatus == .fail else { return }
-      refreshTunDiagnostics(includeExternal: false, runtimeOverrides: runtimeOverrides)
+      refreshTunDiagnostics(includeExternal: tunDiagnostics.externalProbeIncluded, runtimeOverrides: runtimeOverrides)
     }
   }
 
@@ -5647,6 +5788,7 @@ final class AppModel {
   }
 
   private func stopTunDiagnostics(clear: Bool) {
+    tunDiagnosticsRevision &+= 1
     tunDiagnosticsTask?.cancel()
     tunDiagnosticsTask = nil
     tunDiagnosticsSettleTask?.cancel()
@@ -5742,7 +5884,7 @@ final class AppModel {
     }
   }
 
-  func selectProxy(group: ProxyGroup, node: ProxyNode, closeOldConnections: Bool = false) {
+  func selectProxy(group: ProxyGroup, node: ProxyNode) {
     guard node.isSelectable else {
       lastError = "\(node.name) cannot be selected from the runtime."
       return
@@ -5751,54 +5893,10 @@ final class AppModel {
       lastError = "\(group.name) is managed automatically by Mihomo."
       return
     }
-    let previousSelection = group.selected
-    if isCoreRunning, let apiClient {
-      let groupID = group.id
-      if previewRuntimeActive {
-        persistSelectedProxy(groupName: group.name, nodeName: node.name)
-        applySelectedProxy(groupName: group.name, nodeName: node.name)
-        lastError = nil
-      }
-      proxySelectionTasks[groupID]?.cancel()
-      let token = UUID()
-      proxySelectionTokens[groupID] = token
-      proxySelectionInFlightGroups.insert(groupID)
-      proxySelectionTasks[groupID] = Task { @MainActor [weak self] in
-        guard let self else { return }
-        defer {
-          if proxySelectionTokens[groupID] == token {
-            proxySelectionTasks[groupID] = nil
-            proxySelectionTokens[groupID] = nil
-            proxySelectionInFlightGroups.remove(groupID)
-          }
-        }
-        do {
-          try await apiClient.selectProxy(group: group.name, proxy: node.name)
-          guard proxySelectionTokens[groupID] == token, !Task.isCancelled else { return }
-          if !previewRuntimeActive {
-            persistSelectedProxy(groupName: group.name, nodeName: node.name)
-          }
-          applySelectedProxy(groupName: group.name, nodeName: node.name)
-          closeOldConnectionsIfNeeded(
-            enabled: closeOldConnections,
-            previousSelection: previousSelection,
-            newSelection: node.name
-          )
-          lastError = nil
-          reloadRuntimeData()
-        } catch is CancellationError {
-          return
-        } catch {
-          guard proxySelectionTokens[groupID] == token else { return }
-          if previewRuntimeActive {
-            restoreSelectedProxy(groupName: group.name, nodeName: previousSelection)
-          }
-          lastError = UserFacingError.message(for: error)
-        }
-      }
+    if isCoreRunning, let apiClient, runtimeProxyProfileID == profileStore.activeProfileID {
+      beginProxySelection(group: group, nodeName: node.name, client: apiClient)
     } else if canSelectProxyOffline {
-      persistSelectedProxy(groupName: group.name, nodeName: node.name)
-      applySelectedProxy(groupName: group.name, nodeName: node.name)
+      persistSelectedProxy(groupName: group.name, nodeName: node.name, profileID: profileStore.activeProfileID)
       lastError = nil
     } else {
       lastError = proxyRuntimeActionMessage
@@ -6396,8 +6494,7 @@ final class AppModel {
       didRestartHelper = true
     } else if let apiClient {
       do {
-        try await apiClient.reloadConfig(path: runtimeConfig.path, force: true)
-        activateRuntimeArtifacts(materialization, coreLaunched: false)
+        try await reloadRuntimeConfig(materialization, using: apiClient)
         appendAppLog(level: "info", message: "\(reason): Mihomo reloaded \(runtimeConfig.path).")
       } catch is CancellationError {
         throw CancellationError()
@@ -6450,7 +6547,6 @@ final class AppModel {
     apiClient = clientForRuntime
     startStreams(client: clientForRuntime, logLevel: effectiveOverrides.logLevel)
     refreshTunDiagnostics(includeExternal: false, runtimeOverrides: effectiveOverrides)
-    reloadRuntimeData()
   }
 
   private func materializeTunRuntimeConfig(
@@ -6463,8 +6559,7 @@ final class AppModel {
     runtimeOverrides.tunSettings = settings
     return try await generateRuntimeConfig(
       for: profile,
-      overrides: runtimeOverrides,
-      selections: previewSelections
+      overrides: runtimeOverrides
     )
   }
 
@@ -6802,8 +6897,7 @@ final class AppModel {
       var didRestartHelper = false
       if let apiClient {
         do {
-          try await apiClient.reloadConfig(path: runtimeConfig.path, force: true)
-          activateRuntimeArtifacts(materialization, coreLaunched: false)
+          try await reloadRuntimeConfig(materialization, using: apiClient)
           appendAppLog(level: "info", message: "TUN routing repair reloaded \(runtimeConfig.path).")
         } catch is CancellationError {
           throw CancellationError()
@@ -6868,10 +6962,10 @@ final class AppModel {
       reloadRuntimeData()
     } else if systemProxyController.hasManagedSystemDNSState {
       _ = try await restoreTunSystemDNS()
-      clearTunDiagnostics()
+      stopTunDiagnostics(clear: true)
     } else {
       setTunSystemDNSState(.inactive)
-      clearTunDiagnostics()
+      stopTunDiagnostics(clear: true)
     }
     lastError = nil
   }
@@ -6881,28 +6975,33 @@ final class AppModel {
     runtimeOverrides: RuntimeOverrides? = nil
   ) async -> TunDiagnosticsSnapshot {
     guard runtimeOwner == .tunnel || tunEnabled || tunnelCoreRunning else {
-      clearTunDiagnostics()
+      stopTunDiagnostics(clear: true)
       return .empty
     }
     stopTunDiagnostics(clear: false)
     refreshActiveTunDNSMode()
-    let helperStatus = await liveTunHelperStatus(using: helperClient)
-    tunHelperPID = helperStatus.pid
-    let runtimeOverrides = runtimeOverrides ?? currentRuntimeOverrides
-    let servedPorts: Set<Int> = [runtimeOverrides.mixedPort]
-    let snapshot = await tunRuntimeInspector.inspect(
-      TunRuntimeInspectionConfiguration(
-        api: runtimeOverrides.endpoint,
-        tunSettings: runtimeOverrides.tunSettings,
-        helperPID: helperStatus.pid,
-        helperStatusMessage: helperStatus.message,
-        systemDNSState: tunSystemDNSState,
-        systemProxyState: sampleLocalSystemProxyState(servedPorts: servedPorts),
-        servedLocalProxyPorts: servedPorts,
-        includeExternal: includeExternal
-      )
+    return await sampleTunDiagnostics(
+      includeExternal: includeExternal, overrides: runtimeOverrides ?? currentRuntimeOverrides, revision: tunDiagnosticsRevision
     )
-    tunDiagnostics = snapshot
+  }
+
+  private func sampleTunDiagnostics(includeExternal: Bool, overrides: RuntimeOverrides, revision: UInt64) async -> TunDiagnosticsSnapshot {
+    let helperStatus = await liveTunHelperStatus(using: helperClient)
+    guard !Task.isCancelled else { return .empty }
+    let systemProxyState = await sampleLocalSystemProxyState()
+    guard !Task.isCancelled else { return .empty }
+    let servedPorts: Set<Int> = [overrides.mixedPort]
+    let snapshot = await tunRuntimeInspector.inspect(TunRuntimeInspectionConfiguration(
+      api: overrides.endpoint, tunSettings: overrides.tunSettings,
+      helperPID: helperStatus.pid, helperStatusMessage: helperStatus.message,
+      systemDNSState: tunSystemDNSState, systemProxyState: systemProxyState,
+      servedLocalProxyPorts: servedPorts, includeExternal: includeExternal
+    ))
+    if !Task.isCancelled, revision == tunDiagnosticsRevision {
+      tunHelperPID = helperStatus.pid
+      residualSystemProxyEntries = systemProxyState.residualEntries(servedPorts: servedPorts)
+      tunDiagnostics = snapshot
+    }
     return snapshot
   }
 
@@ -6920,24 +7019,17 @@ final class AppModel {
     return await inspectTunRuntimeNow(includeExternal: true, runtimeOverrides: runtimeOverrides)
   }
 
-  /// Reads the live macOS proxy state for one diagnostics pass and remembers the leftovers, so
-  /// the repair action can disable exactly the entries that were observed instead of guessing
-  /// at ports. A read that fails is reported as unavailable rather than as "no proxy set" —
-  /// claiming the clean state we could not observe is how issue #19 stayed invisible.
-  private func sampleLocalSystemProxyState(servedPorts: Set<Int>) async -> LocalSystemProxyObservation {
-    let observation: LocalSystemProxyObservation
+  private func sampleLocalSystemProxyState() async -> LocalSystemProxyObservation {
     do {
       let entries = try await withTimeout(seconds: 6) { @Sendable [systemProxyController] in
         try await systemProxyController.localProxyEntries()
       }
-      observation = .entries(entries)
+      return .entries(entries)
     } catch is CancellationError {
       return .notSampled
     } catch {
-      observation = .unavailable(UserFacingError.message(for: error))
+      return .unavailable(UserFacingError.message(for: error))
     }
-    residualSystemProxyEntries = observation.residualEntries(servedPorts: servedPorts)
-    return observation
   }
 
   /// Turns off exactly the leftover loopback proxies the last diagnostics pass observed. TUN
@@ -7196,10 +7288,11 @@ final class AppModel {
 
   @discardableResult
   func prepareForTermination() async -> Bool {
+    discardProfileRestartIntent()
     previewRuntimeRequested = false
     pendingStartAfterStop = nil
     if let lifecycleStopTask {
-      await lifecycleStopTask.value
+      _ = await lifecycleStopTask.value
     }
     lifecycleStopInFlight = true
     let activeStartTask = startTask
@@ -7207,6 +7300,7 @@ final class AppModel {
     startTask = nil
     startTaskID = nil
     startInFlight = false
+    let activePreviewTask = previewTask
     cancelPendingPreviewRuntimeStart()
     pendingModeTask?.cancel()
     pendingModeTask = nil
@@ -7216,7 +7310,8 @@ final class AppModel {
     profileCoordinator.cancelSubscriptionAutoUpdates()
     cancelRuntimeActionTasks()
     cancelTunHelperPreparation(resetState: false)
-    await activeStartTask?.value
+    _ = await activeStartTask?.result
+    _ = await activePreviewTask?.result
     let result = await stopRuntimeCoordinated(.termination)
     handleStopResult(result)
     lifecycleStopInFlight = false
@@ -7239,7 +7334,7 @@ final class AppModel {
         previewTask = nil
         return
       }
-      await startPreviewRuntime()
+      try await startPreviewRuntime()
     }
   }
 
@@ -7271,7 +7366,7 @@ final class AppModel {
         previewTask = nil
         return
       }
-      await startPreviewRuntime()
+      try await startPreviewRuntime()
     }
   }
 
@@ -7291,7 +7386,10 @@ final class AppModel {
 
   func leavePreviewRuntime() async {
     previewRuntimeRequested = false
-    _ = await leavePreviewRuntimeResult()
+    let activePreviewTask = previewTask
+    cancelPendingPreviewRuntimeStart()
+    _ = await activePreviewTask?.result
+    _ = await leavePreviewRuntimeResult(cancelsPendingStart: false)
   }
 
   private func leavePreviewRuntimeResult(cancelsPendingStart: Bool = true) async -> RuntimeStopResult {
@@ -7332,7 +7430,7 @@ final class AppModel {
     return result
   }
 
-  private func startPreviewRuntime() async {
+  private func startPreviewRuntime() async throws {
     defer { previewTask = nil }
     do {
       let profile = try requireActiveProfile()
@@ -7342,7 +7440,7 @@ final class AppModel {
         overrides: previewOverrides
       )
       let runtimeConfig = materialization.runtimeConfigURL
-      let client = try MihomoAPIClient(baseURL: previewOverrides.endpoint.baseURL, secret: previewOverrides.secret)
+      let client = try runtimeClient(previewOverrides)
       previewRuntimeOverrides = previewOverrides
       previewRuntimeActive = true
       runtimeOwner = .preview
@@ -7358,39 +7456,26 @@ final class AppModel {
       try Task.checkCancellation()
       apiClient = client
       try Task.checkCancellation()
-      do {
-        let knownDelayStates = proxyDelayStateMap(from: proxyGroups)
-        let cachedRuntimeGroups = proxyGroups
-        let runtimeGroups = try await client.proxyGroups()
-        let providers = await (try? client.structuredProxyProviders()) ?? []
-        proxyProviders = providersPreservingKnownDelayStates(providers)
-        proxyGroups = enrichProxyGroupsWithKnownEndpoints(
-          runtimeGroups,
-          providers: providers,
-          cachedRuntimeGroups: cachedRuntimeGroups
-        ).preservingKnownDelayStates(knownDelayStates, profileID: profileStore.activeProfileID)
-      } catch {
-        // Best-effort initial fetch; UI still shows YAML preview if this fails.
+      if profileStore.activeProfileID == profile.id {
+        startRuntimeReload(apiClient: client, previewGroupsOnly: true)
       }
-    } catch is CancellationError {
-      previewRuntimeActive = false
-      previewRuntimeOverrides = nil
-      let stopResult = await coreController.stop()
-      if let error = stopResult.error {
-        appendAppLog(level: "error", message: UserFacingError.message(for: error))
-      }
-      apiClient = nil
-      runtimeOwner = .stopped
+      try Task.checkCancellation()
     } catch {
-      previewRuntimeActive = false
-      previewRuntimeOverrides = nil
       let stopResult = await coreController.stop()
       if let stopError = stopResult.error {
-        appendAppLog(level: "error", message: UserFacingError.message(for: stopError))
+        if !profileActivationInterrupted { profileCleanupRetryMode = .preview }
+        let failure = UserFacingError.message(for: stopError)
+        appendAppLog(level: "error", message: failure)
+        throw AppError.coreStopFailed(failure)
       }
+      previewRuntimeActive = false
+      previewRuntimeOverrides = nil
       apiClient = nil
       runtimeOwner = .stopped
-      appendAppLog(level: "debug", message: "Preview runtime unavailable: \(UserFacingError.message(for: error))")
+      if !(error is CancellationError) {
+        appendAppLog(level: "debug", message: "Preview runtime unavailable: \(UserFacingError.message(for: error))")
+      }
+      throw error
     }
   }
 
@@ -7469,10 +7554,7 @@ final class AppModel {
       pendingRuntimeSettingsApplyReason = nil
     }
 
-    proxySelectionTasks.values.forEach { $0.cancel() }
-    proxySelectionTasks.removeAll()
-    proxySelectionInFlightGroups.removeAll()
-    proxySelectionTokens.removeAll()
+    invalidateProxySelectionContext()
 
     proxyDelayTests.cancelAll()
 
@@ -7515,11 +7597,7 @@ final class AppModel {
     closeAllConnectionsToken = nil
     closingAllConnections = false
 
-    runtimeReloadTask?.cancel()
-    runtimeReloadTask = nil
-    runtimeReloadToken = nil
-    runtimeReloadPending = false
-    runtimeDataLoading = false
+    cancelRuntimeReload()
 
     tunSettingsApplyTask?.cancel()
     tunSettingsApplyTask = nil
@@ -7656,11 +7734,13 @@ final class AppModel {
     }
     tunEnabled = false
     if result.succeeded {
+      profileCleanupRetryMode = nil
+      profileCoordinator.confirmSelectionIfIdle()
       clearActiveRuntimeArtifacts()
       settings.clearAppliedRuntimeSettingsSnapshot()
       runtimeSettingsApplyState = .idle
     }
-    if result.succeeded, purpose.schedulesPreviewRestart {
+    if result.succeeded, purpose.schedulesPreviewRestart, profileCoordinator.activatingProfileID == nil {
       schedulePreviewRuntimeStartIfReady()
     }
     return result
@@ -7698,37 +7778,137 @@ final class AppModel {
     return apiClient
   }
 
-  private func applySelectedProxy(groupName: String, nodeName: String?) {
-    updateProxyGroupCollections { groups in
-      guard let index = groups.firstIndex(where: { $0.name == groupName }) else { return }
-      groups[index].selected = nodeName
-    }
+  private func invalidateProxySelectionContext() {
+    proxyContextID = UUID()
+    pendingSelectionRestore.removeAll()
+    proxySelectionTasks.values.forEach { $0.cancel() }
+    proxySelectionTasks.removeAll()
+    proxySelectionTokens.removeAll()
+    proxySelectionInFlightGroups.removeAll()
   }
 
-  private func persistSelectedProxy(groupName: String, nodeName: String) {
+  private func restorePendingProxySelections(
+    in groups: [ProxyGroup], providers: [ProxyProvider], client: any MihomoAPIControlling, context: UUID
+  ) async throws -> [ProxyGroup] {
+    let selectors = groups.filter { $0.allowsManualProxySelection && pendingSelectionRestore[$0.name] != nil }
+    let candidates = ResolvedProxyCatalog(groups: selectors, providers: providers).groups
+    var attempted: [String: String] = [:]
+    for group in candidates {
+      guard proxySelectionTokens[group.id] == nil, let desired = pendingSelectionRestore[group.name] else { continue }
+      if group.selected == desired {
+        pendingSelectionRestore.removeValue(forKey: group.name)
+        continue
+      }
+      guard group.nodes.contains(where: { $0.isSelectable && $0.name == desired }) else { continue }
+      do {
+        let applied = try await proxySelectionGate.run { @MainActor in
+          guard context == self.proxyContextID else { throw CancellationError() }
+          guard self.proxySelectionTokens[group.id] == nil, self.pendingSelectionRestore[group.name] == desired else { return false }
+          try await client.selectProxy(group: group.name, proxy: desired)
+          return true
+        }
+        guard context == proxyContextID else { throw CancellationError() }
+        if applied { attempted[group.name] = desired }
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch {
+        guard context == proxyContextID else { throw CancellationError() }
+        appendAppLog(level: "warn", message: UserFacingError.message(for: error))
+      }
+    }
+    guard !attempted.isEmpty else { return groups }
+    let readback = try await client.proxyGroups()
+    guard context == proxyContextID, !Task.isCancelled else { throw CancellationError() }
+    for (name, desired) in attempted where pendingSelectionRestore[name] == desired {
+      if readback.first(where: { $0.name == name })?.selected == desired {
+        pendingSelectionRestore.removeValue(forKey: name)
+      } else {
+        appendAppLog(level: "warn", message: String(format: String(localized: "ClashMax could not switch to %@."), desired))
+      }
+    }
+    return readback
+  }
+
+  @discardableResult
+  private func beginProxySelection(
+    group: ProxyGroup, nodeName: String, client: any MihomoAPIControlling
+  ) -> Task<Void, Error> {
+    let groupID = group.id
+    let profileID = runtimeProxyProfileID
+    let previousSelection = group.selected
+    let token = UUID()
+    proxySelectionTasks[groupID]?.cancel()
+    proxySelectionTokens[groupID] = token
+    proxySelectionInFlightGroups.insert(groupID)
+    let task = Task { @MainActor in
+      defer {
+        if proxySelectionTokens[groupID] == token {
+          proxySelectionTasks[groupID] = nil
+          proxySelectionTokens[groupID] = nil
+          proxySelectionInFlightGroups.remove(groupID)
+        }
+      }
+      do {
+        try await proxySelectionGate.run { @MainActor [self] in
+          guard proxySelectionTokens[groupID] == token else { throw CancellationError() }
+          try await client.selectProxy(group: group.name, proxy: nodeName)
+          guard proxySelectionTokens[groupID] == token else { throw CancellationError() }
+          let groups = try await client.proxyGroups()
+          guard proxySelectionTokens[groupID] == token, isCoreRunning, !Task.isCancelled else { throw CancellationError() }
+          let actual = groups.first { $0.name == group.name }
+          proxySelectionRevision &+= 1
+          if let index = proxyGroups.firstIndex(where: { $0.id == groupID }) {
+            proxyGroups[index].selected = actual?.selected
+          } else if let actual {
+            proxyGroups.append(actual)
+          }
+          guard actual?.selected == nodeName else {
+            throw ClashMaxIntentError(String(format: String(localized: "ClashMax could not switch to %@."), nodeName))
+          }
+          pendingSelectionRestore.removeValue(forKey: group.name)
+          persistSelectedProxy(groupName: group.name, nodeName: nodeName, profileID: profileID)
+          lastError = nil
+          reloadRuntimeData()
+        }
+        guard proxySelectionTokens[groupID] == token, !Task.isCancelled else { throw CancellationError() }
+        await refreshAfterProxySelection(groupName: group.name, previousSelection: previousSelection, newSelection: nodeName)
+      } catch {
+        guard proxySelectionTokens[groupID] == token, !Task.isCancelled else { throw CancellationError() }
+        lastError = UserFacingError.message(for: error)
+        throw error
+      }
+    }
+    proxySelectionTasks[groupID] = task
+    return task
+  }
+
+  private func persistSelectedProxy(groupName: String, nodeName: String, profileID: Profile.ID?) {
     previewSelections[groupName] = nodeName
-    saveCurrentPreviewSelections()
+    proxyPreview.saveSelections(for: profileID)
   }
 
-  private func restoreSelectedProxy(groupName: String, nodeName: String?) {
-    if let nodeName {
-      previewSelections[groupName] = nodeName
-    } else {
-      previewSelections.removeValue(forKey: groupName)
+  private func refreshAfterProxySelection(groupName: String, previousSelection: String?, newSelection: String) async {
+    guard isRunning, previousSelection != newSelection else { return }
+    publicIP.cancel(clearState: true)
+    refreshPublicIPInfo(force: true)
+    if runtimeOwner == .tunnel || tunnelCoreRunning || tunEnabled {
+      clearTunDiagnostics()
+      refreshTunDiagnostics()
     }
-    saveCurrentPreviewSelections()
-    applySelectedProxy(groupName: groupName, nodeName: nodeName)
-  }
-
-  private func closeOldConnectionsIfNeeded(enabled: Bool, previousSelection: String?, newSelection: String) {
-    guard enabled,
-          let previousSelection,
-          previousSelection != newSelection
+    guard proxyPageSettings.closesOldConnectionsAfterSwitch, let apiClient else { return }
+    let profileID = profileStore.activeProfileID
+    let streamToken = runtimeStreamToken
+    let selectionToken = proxySelectionTokens[groupName]
+    let connectionRevision = connectionReportRevision
+    // The connections stream can be idle when its page is closed. Query the core at switch time.
+    let report = try? await apiClient.connections()
+    guard !Task.isCancelled, isRunning, profileID == profileStore.activeProfileID, streamToken == runtimeStreamToken,
+          selectionToken == proxySelectionTokens[groupName]
     else { return }
-    let staleConnections = connections.filter { connection in
-      connection.chain.contains(previousSelection)
+    if let report, connectionRevision == connectionReportRevision {
+      connections = report.connections
     }
-    for connection in staleConnections {
+    for connection in connections where connection.usesDifferentProxy(than: newSelection, in: groupName) {
       closeConnection(connection)
     }
   }
@@ -7747,29 +7927,9 @@ final class AppModel {
     proxyNodeKey(group: group, node: node)
   }
 
-  private func updateRuntimeProxyGroups(_ update: (inout [ProxyGroup]) -> Void) {
-    guard !proxyGroups.isEmpty else { return }
-    var groups = proxyGroups
-    update(&groups)
-    proxyGroups = groups
-  }
-
-  private func updateProxyGroupCollections(_ update: (inout [ProxyGroup]) -> Void) {
-    if !proxyGroups.isEmpty {
-      var runtime = proxyGroups
-      update(&runtime)
-      proxyGroups = runtime
-    }
-    if !profilePreviewGroups.isEmpty {
-      var preview = profilePreviewGroups
-      update(&preview)
-      profilePreviewGroups = preview
-    }
-  }
-
   private func removeConnection(id: ConnectionSnapshot.ID) {
-    let remaining = connections.filter { $0.id != id }
-    runtimeData.replaceConnections(remaining)
+    connectionReportRevision &+= 1
+    runtimeData.removeConnection(id: id)
   }
 
   private func proxyDelayStateMap(from groups: [ProxyGroup]) -> [ProxyNodeKey: ProxyDelayState] {
@@ -7891,9 +8051,27 @@ final class AppModel {
     activeRuntimeConfigMaterialization?.artifactURLs ?? []
   }
 
+  private func reloadRuntimeConfig(_ materialization: RuntimeConfigMaterializationResult, using client: any MihomoAPIControlling) async throws {
+    // Drain selector PUTs to this controller before replacing groups that may reuse their names.
+    try await proxySelectionGate.run { @MainActor in
+      guard materialization.profileID == self.profileStore.activeProfileID else { throw CancellationError() }
+      try await client.reloadConfig(path: materialization.runtimeConfigURL.path, force: true)
+      try Task.checkCancellation()
+      guard materialization.profileID == self.profileStore.activeProfileID else { throw CancellationError() }
+      self.activateRuntimeArtifacts(materialization, coreLaunched: false)
+    }
+  }
+
   /// `coreLaunched` is true when this config came with a new core process (start or helper
   /// restart) and false for a hot reload into the running one.
   private func activateRuntimeArtifacts(_ materialization: RuntimeConfigMaterializationResult, coreLaunched: Bool) {
+    cancelRuntimeReload()
+    invalidateProxySelectionContext()
+    runtimeProxyProfileID = materialization.profileID
+    if !materialization.usesSharedSelectionCache {
+      pendingSelectionRestore = proxyPreview.storedSelections(for: materialization.profileID)
+        .filter { !materialization.rawDefaultSelectionGroups.contains($0.key) }
+    }
     activeRuntimeConfigMaterialization = materialization
     runtimeData.setProcessRoutePlan(materialization.processRoutePlan)
     if coreLaunched {
@@ -7910,6 +8088,7 @@ final class AppModel {
 
   private func clearActiveRuntimeArtifacts() {
     activeRuntimeConfigMaterialization = nil
+    runtimeProxyProfileID = nil
     runtimeData.setProcessRoutePlan(.init())
     runtimeDiagnostics.clearRuntimeFacts()
   }
@@ -8089,7 +8268,7 @@ final class AppModel {
       profile: targetProfile,
       paths: paths,
       overrides: overrides ?? self.overrides,
-      selectionOverrides: selectionOverrides ?? previewSelections,
+      selectionOverrides: selectionOverrides ?? proxyPreview.storedSelections(for: targetProfile.id),
       runtimeSnippets: snippets,
       options: resolved.options,
       preflight: resolved.mode
@@ -8164,7 +8343,7 @@ final class AppModel {
       profile: profile,
       paths: paths,
       overrides: overrides,
-      selectionOverrides: selectionOverrides ?? previewSelections,
+      selectionOverrides: selectionOverrides ?? proxyPreview.storedSelections(for: profile.id),
       runtimeSnippets: runtimeSnippets,
       options: effectiveRuntimeOptions,
       preflight: preflightMode
@@ -8197,7 +8376,6 @@ final class AppModel {
   private func generateRuntimeConfig(
     for profile: Profile,
     overrides: RuntimeOverrides? = nil,
-    selections: [String: String] = [:],
     options: RuntimeConfigOptions = .default
   ) async throws -> RuntimeConfigMaterializationResult {
     let effectiveOverrides = overrides ?? self.overrides
@@ -8211,12 +8389,13 @@ final class AppModel {
     )
     let materialization = try await runtimeConfigMaterializer.materializeResult(
       RuntimeConfigMaterializationRequest(
+        profileID: profile.id,
         profileName: profile.name,
         sourcePath: profile.originalConfigPath,
         runtimeConfigURL: paths.runtimeConfigURL(for: profile),
         providerContentURL: paths.runtimeProviderContentURL(for: profile),
         overrides: effectiveOverrides,
-        selectionOverrides: selections,
+        selectionOverrides: proxyPreview.storedSelections(for: profile.id),
         options: effectiveOptions,
         protectedArtifactURLs: protectedRuntimeArtifactURLs
       )
@@ -8510,10 +8689,6 @@ final class AppModel {
     profileCoordinator.loadSelectionsForActiveProfile()
   }
 
-  private func saveCurrentPreviewSelections(forProfileID overrideID: Profile.ID? = nil) {
-    profileCoordinator.saveCurrentSelections(forProfileID: overrideID)
-  }
-
   private func recoverDanglingSystemProxyIfNeeded() {
     systemProxy.recoverDanglingIfNeeded(
       settingsProvider: { [weak self] in
@@ -8785,7 +8960,7 @@ extension AppModel {
 /// `clashmax://` URL and returning before anything ran.
 extension AppModel: ClashMaxIntentControlling {
   var intentLifecyclePhase: ClashMaxIntentLifecyclePhase {
-    if startTask != nil || startInFlight || lifecycleStopInFlight || stopTask != nil
+    if profileCoordinator.activatingProfileID != nil || startTask != nil || startInFlight || lifecycleStopInFlight || stopTask != nil
       || pendingStartAfterStop != nil || tunLaunchInFlight || tunStartAwaitingHelperReply
     {
       return .transitioning
@@ -8826,7 +9001,7 @@ extension AppModel: ClashMaxIntentControlling {
 
   var intentProfiles: [ClashMaxIntentProfile] {
     profileStore.profiles.map { profile in
-      ClashMaxIntentProfile(id: profile.id, name: profile.name, isActive: profile.id == profileStore.activeProfileID)
+      ClashMaxIntentProfile(id: profile.id, name: profile.name, isActive: profile.id == profileCoordinator.confirmedProfileID)
     }
   }
 
@@ -8885,12 +9060,17 @@ extension AppModel: ClashMaxIntentControlling {
     )
   }
 
-  func selectProfileForIntent(id: Profile.ID) async throws {
+  func selectProfileForIntent(id: Profile.ID) async throws -> ProfileActivationResult {
     guard let profile = profileStore.profiles.first(where: { $0.id == id }) else {
       throw ClashMaxIntentError(String(localized: "That profile no longer exists in ClashMax."))
     }
-    guard await selectProfileAsync(profile) else {
-      throw ClashMaxIntentError(lastError ?? String(localized: "ClashMax could not switch profiles."))
+    do {
+      let result = try await profileCoordinator.selectProfile(profile)
+      lastError = nil
+      return result
+    } catch {
+      lastError = UserFacingError.message(for: error)
+      throw error
     }
   }
 
@@ -8903,27 +9083,7 @@ extension AppModel: ClashMaxIntentControlling {
     guard let group = visibleProxyGroups.first(where: { $0.name == groupName }) else {
       throw ClashMaxIntentError(String(format: String(localized: "The running profile has no proxy group named %@."), groupName))
     }
-    let previousSelection = group.selected
-    // A Proxies-page selection still in flight for this group would otherwise land after this one.
-    proxySelectionTasks[group.id]?.cancel()
-    proxySelectionTasks[group.id] = nil
-    proxySelectionTokens[group.id] = nil
-    proxySelectionInFlightGroups.remove(group.id)
-    do {
-      try await apiClient.selectProxy(group: group.name, proxy: nodeName)
-    } catch {
-      lastError = UserFacingError.message(for: error)
-      throw error
-    }
-    persistSelectedProxy(groupName: group.name, nodeName: nodeName)
-    applySelectedProxy(groupName: group.name, nodeName: nodeName)
-    closeOldConnectionsIfNeeded(
-      enabled: proxyPageSettings.closesOldConnectionsAfterSwitch,
-      previousSelection: previousSelection,
-      newSelection: nodeName
-    )
-    lastError = nil
-    reloadRuntimeData()
+    try await beginProxySelection(group: group, nodeName: nodeName, client: apiClient).value
   }
 
   func updateAllSubscriptionsForIntent() async -> SubscriptionUpdateBatchReport {

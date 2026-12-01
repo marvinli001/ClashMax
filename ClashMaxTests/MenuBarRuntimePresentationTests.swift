@@ -500,6 +500,18 @@ final class MenuBarNodeSelectionTests: XCTestCase {
     )
   }
 
+  func testRunningPickerUsesOnlyTheNodeReportedByTheController() {
+    var group = ProxyGroup(name: "Proxy", type: "Selector", selected: nil, nodes: [node("HK"), node("JP")])
+    for unreported in [nil, ""] as [String?] {
+      group.selected = unreported
+      XCTAssertEqual(MenuBarNodeSelection.currentSelectionLabel(for: group, isCoreRunning: true), String(localized: "Select"))
+      XCTAssertNil(DashboardProxySelectionState.currentNode(in: group, isCoreRunning: true))
+    }
+    group.selected = "JP"
+    XCTAssertEqual(MenuBarNodeSelection.currentSelectionLabel(for: group, isCoreRunning: true), "JP")
+    XCTAssertEqual(DashboardProxySelectionState.currentNode(in: group, isCoreRunning: true)?.name, "JP")
+  }
+
   func testGroupRowLayoutKeepsFourRowsAndMovesTheRestIntoOneMenu() {
     let groups = (1...9).map { group(name: "G\($0)", type: "Selector") }
 

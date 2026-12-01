@@ -40,7 +40,6 @@ final class PublicIPCoordinator {
         let info = try await self.client.fetchPublicIPInfo()
         guard !Task.isCancelled else { return }
         state = .loaded(info)
-      } catch is CancellationError {
       } catch {
         guard !Task.isCancelled else { return }
         state = .failed(

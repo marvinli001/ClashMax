@@ -154,7 +154,7 @@ private func localizedPageText(_ value: String) -> String {
 /// An inspector belongs to the window's split view; pages publish its selection and actions.
 struct WorkspaceInspectorRequest: Equatable {
   enum Selection: Equatable {
-    case profile(Profile?, active: Bool, updating: Bool, upstreamName: String?)
+    case profile(Profile?, active: Bool, activating: Bool, updating: Bool, upstreamName: String?)
     case connections([ConnectionSnapshot], actionState: String, closingIDs: Set<ConnectionSnapshot.ID>)
   }
 

@@ -32,6 +32,8 @@ struct RuntimeConfigGeneration: Equatable, Sendable {
   /// through as authored apart from the app-managed keys.
   var notes: [String]
   var processRoutePlan = NEProcessRoutePlan()
+  var usesSharedSelectionCache = false
+  var rawDefaultSelectionGroups: Set<String> = []
 }
 
 struct ConfigNormalizer {
@@ -329,11 +331,17 @@ struct ConfigNormalizer {
       root["rules"] = mergedRules(existing: root["rules"], overlay: ruleOverlay)
     }
 
+    // Mihomo's selection cache is keyed only by group name across all profiles in its working directory.
+    var profile = root["profile"] as? [String: Any] ?? [:]
+    profile["store-selected"] = false
+    root["profile"] = profile
+
     if !selectionOverrides.isEmpty,
        var groups = root["proxy-groups"] as? [Any]
     {
       for index in groups.indices {
         guard var group = groups[index] as? [String: Any],
+              group["type"] as? String == "select",
               let groupName = group["name"] as? String,
               let selected = selectionOverrides[groupName],
               selectionOverrideIsAllowed(
@@ -342,21 +350,19 @@ struct ConfigNormalizer {
                 providerContentProxyNames: providerContentProxyNames
               )
         else { continue }
-        group["now"] = selected
+        group["default-selected"] = selected
         groups[index] = group
       }
       root["proxy-groups"] = groups
     }
 
-    // ROADMAP INV-2. The last word belongs to the user: every app-managed key above has already
-    // been written, so a raw patch can reach `mode`, `tun.*`, `dns.enable`, the geo keys, and any
-    // key ClashMax has no UI for at all. The legacy per-profile merge near the top of this method
-    // cannot — it runs before these writes, which is exactly why it was never a real escape hatch.
-    // Placed before the outbound-proxy work so a patch cannot smuggle in a reserved proxy name and
-    // so the final DNS check still sees what Mihomo will read.
+    // Raw patches can explicitly opt into the shared cache or supply their own selector defaults.
+    // The controller must honor those settings when restoring this profile's choices.
+    var rawDefaultSelectionGroups: Set<String> = []
     for rawYAMLPatch in snippetApplication.rawYAMLPatches {
-      root = try rawYAMLPatchedRoot(base: root, patch: rawYAMLPatch)
+      root = try rawYAMLPatchedRoot(base: root, patch: rawYAMLPatch, rawDefaultSelectionGroups: &rawDefaultSelectionGroups)
     }
+
     // A raw patch cannot set `mixed-port` (reserved), but it can still add `port:`; the inbound
     // port promise has to hold after the last write, not only after the profile.
     Self.removeProfileInboundPortKeys(from: &root, source: "raw YAML snippet", notes: &notes)
@@ -409,7 +415,13 @@ struct ConfigNormalizer {
          let port = listen.split(separator: ":").last.flatMap({ Int($0) }) { reserved.insert(port) }
       processPlan = try rewriter.apply(to: &root, reservedPorts: reserved)
     }
-    return try RuntimeConfigGeneration(yaml: Yams.dump(object: root, sortKeys: false), notes: notes, processRoutePlan: processPlan)
+    return try RuntimeConfigGeneration(
+      yaml: Yams.dump(object: root, sortKeys: false),
+      notes: notes,
+      processRoutePlan: processPlan,
+      usesSharedSelectionCache: (root["profile"] as? [String: Any])?["store-selected"] as? Bool == true,
+      rawDefaultSelectionGroups: rawDefaultSelectionGroups
+    )
   }
 
   /// Root-level Mihomo inbound listener keys a profile may carry that ClashMax never passes
@@ -911,7 +923,11 @@ struct ConfigNormalizer {
   /// A raw YAML snippet, applied after everything the app manages. Both the parse and the reserved
   /// keys are re-checked here rather than trusted from the editor: this is the only path the
   /// generated config actually goes through, and a snippet can also arrive from a restored backup.
-  private func rawYAMLPatchedRoot(base: [String: Any], patch: RawYAMLPatchSettings) throws -> [String: Any] {
+  private func rawYAMLPatchedRoot(
+    base: [String: Any],
+    patch: RawYAMLPatchSettings,
+    rawDefaultSelectionGroups: inout Set<String>
+  ) throws -> [String: Any] {
     let overlay: [String: Any]
     do {
       overlay = try patch.parsedMapping()
@@ -921,6 +937,14 @@ struct ConfigNormalizer {
       )
     }
     guard !overlay.isEmpty else { return base }
+    if let groups = overlay["proxy-groups"] as? [[String: Any]] {
+      if patch.listStrategy == .replace {
+        rawDefaultSelectionGroups.removeAll()
+      }
+      for group in groups where group["default-selected"] != nil {
+        if let name = group["name"] as? String { rawDefaultSelectionGroups.insert(name) }
+      }
+    }
     return mergedRuntimeMapping(base: base, overlay: overlay, listStrategy: patch.listStrategy)
   }
 
@@ -1107,10 +1131,14 @@ struct ConfigNormalizer {
     if proxyNames(in: group).contains(selected) {
       return true
     }
-    if let providerContentProxyNames {
+    if ["include-all", "include-all-providers", "include-all-proxies"].contains(where: { group[$0] as? Bool == true }) {
+      return true
+    }
+    let providers = providerReferences(in: group)
+    if providers == [Self.appManagedProviderName], let providerContentProxyNames {
       return providerContentProxyNames.contains(selected)
     }
-    return !providerReferences(in: group).isEmpty
+    return !providers.isEmpty
   }
 
   private func providerReferences(in group: [String: Any]) -> Set<String> {
@@ -1628,7 +1656,7 @@ struct ProfilePreviewBuilder {
       return ProxyGroup(
         name: name,
         type: groupType,
-        selected: string(group["now"]),
+        selected: groupType == "select" ? string(group["default-selected"]) : nil,
         nodes: nodes
       )
     }

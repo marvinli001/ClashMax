@@ -83,6 +83,37 @@ final class ProfileStoreTests: XCTestCase {
     XCTAssertFalse(FileManager.default.fileExists(atPath: renamed.originalConfigPath))
   }
 
+  func testStagedProfilesPersistWithoutReplacingActiveProfileAndCanRetrySelection() async throws {
+    let fixture = try TemporaryProfileFixture()
+    let disk = ControllableProfileDiskIO()
+    let store = ProfileStore(paths: fixture.paths, keychain: InMemorySecretStore(), diskIO: disk)
+    let local = try await store.importLocalConfig(from: fixture.configURL, activate: false)
+    XCTAssertNil(store.activeProfileID)
+    try await store.select(local)
+
+    let manual = try await store.addManualProxyProfile(endpointID: UUID(), activate: false)
+    let recorder = URLProtocolRecorder(
+      responseBody: "proxies:\n  - name: DIRECT\n    type: direct\n",
+      responseHeaders: ["Content-Type": "text/yaml"]
+    )
+    let subscription = try await store.addSubscription(
+      url: URL(string: "https://example.com/sub")!,
+      session: URLSession(configuration: recorder.configuration),
+      activate: false
+    )
+
+    await disk.failNextManifestSave()
+    await XCTAssertThrowsErrorAsync { try await store.select(subscription) }
+
+    XCTAssertEqual(store.activeProfileID, local.id)
+    let manifest = try await disk.loadManifest(from: fixture.paths.manifestURL)
+    XCTAssertEqual(manifest?.activeProfileID, local.id)
+    XCTAssertEqual(manifest?.profiles.map(\.id), [local.id, manual.id, subscription.id])
+
+    try await store.select(subscription)
+    XCTAssertEqual(store.activeProfileID, subscription.id)
+  }
+
   func testConcurrentRenameAndDeleteDoNotRestoreDeletedProfile() async throws {
     let fixture = try TemporaryProfileFixture()
     let secrets = InMemorySecretStore()
@@ -154,6 +185,28 @@ final class ProfileStoreTests: XCTestCase {
     try await store.select(profile)
 
     XCTAssertEqual(counter.count, 0, "re-selecting the already-active profile must not invalidate activeProfileID or profiles")
+  }
+
+  func testClearedSelectionPersistsAndSelectingDeletedProfileFails() async throws {
+    let fixture = try TemporaryProfileFixture()
+    let store = ProfileStore(paths: fixture.paths, keychain: InMemorySecretStore())
+    let deleted = try await store.importLocalConfig(from: fixture.configURL)
+    let remaining = try await store.importLocalConfig(from: fixture.configURL)
+    try await store.delete(deleted)
+
+    do {
+      try await store.select(deleted)
+      XCTFail("Selecting a deleted profile must fail")
+    } catch {
+      XCTAssertEqual(error as? ProfileStoreError, .profileNotFound)
+    }
+    XCTAssertEqual(store.activeProfileID, remaining.id)
+    try await store.select(nil)
+
+    let reloaded = ProfileStore(paths: fixture.paths, keychain: InMemorySecretStore())
+    await reloaded.waitForManifestLoad()
+    XCTAssertEqual(reloaded.profiles.map(\.id), [remaining.id])
+    XCTAssertNil(reloaded.activeProfileID)
   }
 
   func testProfileDecodesDefaultSubscriptionProviderOptionsFromOldManifest() throws {

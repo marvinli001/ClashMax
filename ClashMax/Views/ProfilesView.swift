@@ -171,7 +171,7 @@ struct ProfilesView: View {
     }
     .preference(key: WorkspaceInspectorPreference.self, value: WorkspaceInspectorRequest(
       section: .profiles,
-      selection: .profile(selectedProfile, active: selectedProfile?.id == profileStore.activeProfileID,
+      selection: .profile(selectedProfile, active: isCurrent(selectedProfile), activating: isActivating(selectedProfile),
                           updating: selectedProfile.map(isUpdating) ?? false,
                           upstreamName: selectedProfile.flatMap(upstreamEndpoint)?.name),
       isPresented: selectedProfile != nil && ProfilesLayout.showsDetailPane(pageWidth: pageWidth, requested: showsDetailPane),
@@ -208,7 +208,8 @@ struct ProfilesView: View {
       }
     }
     .sheet(isPresented: $addSubscriptionPresented) {
-      AddSubscriptionSheet(onCancel: { addSubscriptionPresented = false }) {
+      AddSubscriptionSheet(onCancel: { addSubscriptionPresented = false }) { profile, _ in
+        selectedProfileID = profile.id
         addSubscriptionPresented = false
       }
       .environment(appModel)
@@ -240,15 +241,9 @@ struct ProfilesView: View {
     .sheet(isPresented: $manualProxySheetPresented) {
       ManualProxyProfileSheet(
         onCancel: { manualProxySheetPresented = false },
-        onSave: { endpoint, password, profileName in
-          Task { @MainActor in
-            guard await appModel.addManualProxyProfile(
-              endpoint: endpoint,
-              password: password,
-              profileName: profileName
-            ) else { return }
-            manualProxySheetPresented = false
-          }
+        onAdded: { profile in
+          selectedProfileID = profile.id
+          manualProxySheetPresented = false
         }
       )
       .environment(appModel)
@@ -263,7 +258,7 @@ struct ProfilesView: View {
       let resolvedProfile = currentProfile(matching: profile) ?? profile
       ProfileProviderInsightsSheet(
         profile: resolvedProfile,
-        isActive: profileStore.activeProfileID == resolvedProfile.id,
+        isActive: isCurrent(resolvedProfile),
         summary: providerInsightsSummary(for: resolvedProfile),
         onClose: { providerInsightsProfile = nil }
       )
@@ -375,13 +370,13 @@ struct ProfilesView: View {
   /// Shared between the More menu and the row context menu so both offer exactly the same set.
   @ViewBuilder
   private func profileActions(for profile: Profile?, includesEdit: Bool) -> some View {
-    let isActive = profile.map { profileStore.activeProfileID == $0.id } ?? false
+    let selectedOrActivatingID = profileCoordinator.activatingProfileID ?? profileCoordinator.confirmedProfileID
     Button(String(localized: "Set as Current")) {
       if let profile {
         appModel.selectProfile(profile)
       }
     }
-    .disabled(profile == nil || isActive)
+    .disabled(profile == nil || selectedOrActivatingID == profile?.id)
 
     if includesEdit {
       Button(String(localized: "Edit…")) {
@@ -464,7 +459,8 @@ struct ProfilesView: View {
   private func profileDetails(_ profile: Profile?) -> some View {
     ProfileDetailPane(
       profile: profile,
-      isActive: profile.map { profileStore.activeProfileID == $0.id } ?? false,
+      isActive: isCurrent(profile),
+      isActivating: isActivating(profile),
       isUpdating: profile.map(isUpdating) ?? false,
       sourceSummary: profile.map(sourceSummary) ?? "",
       upstreamEndpointName: profile.flatMap(upstreamEndpoint)?.name,
@@ -481,7 +477,8 @@ struct ProfilesView: View {
       TableColumn("Name") { profile in
         ProfileNameCell(
           profile: profile,
-          isActive: profileStore.activeProfileID == profile.id,
+          isActive: isCurrent(profile),
+          isActivating: isActivating(profile),
           isUpdating: isUpdating(profile)
         )
       }
@@ -541,6 +538,16 @@ struct ProfilesView: View {
     selectedProfileID = profileStore.activeProfileID.flatMap { activeID in
       profiles.first { $0.id == activeID }?.id
     } ?? profiles.first?.id
+  }
+
+  private func isCurrent(_ profile: Profile?) -> Bool {
+    guard let profile else { return false }
+    return profileCoordinator.confirmedProfileID == profile.id
+  }
+
+  private func isActivating(_ profile: Profile?) -> Bool {
+    guard let profile else { return false }
+    return profileCoordinator.activatingProfileID == profile.id
   }
 
   private func isUpdating(_ profile: Profile) -> Bool {
@@ -626,7 +633,7 @@ struct ProfilesView: View {
   }
 
   private func providerInsightsSummary(for profile: Profile) -> ProviderAnalyticsProfileSummary {
-    let isActive = profileStore.activeProfileID == profile.id
+    let isActive = isCurrent(profile)
     return providerAnalytics.summary(
       profileID: profile.id,
       profileTraffic: profile.subscriptionMetadata?.traffic,
@@ -1108,16 +1115,23 @@ private struct ClientMigrationReportSheet: View {
 private struct ProfileNameCell: View {
   let profile: Profile
   let isActive: Bool
+  let isActivating: Bool
   let isUpdating: Bool
 
   var body: some View {
     HStack(spacing: 8) {
-      Image(systemName: "checkmark.circle.fill")
-        .foregroundStyle(Color.accentColor)
-        .opacity(isActive ? 1 : 0)
-        .frame(width: 16)
-        .accessibilityHidden(!isActive)
-        .accessibilityLabel("Current")
+      if isActivating {
+        ProgressView()
+          .controlSize(.mini)
+          .frame(width: 16)
+      } else {
+        Image(systemName: "checkmark.circle.fill")
+          .foregroundStyle(Color.accentColor)
+          .opacity(isActive ? 1 : 0)
+          .frame(width: 16)
+          .accessibilityHidden(!isActive)
+          .accessibilityLabel("Current")
+      }
 
       Text(profile.name)
         .fontWeight(isActive ? .semibold : .regular)
@@ -1139,6 +1153,7 @@ private struct ProfileNameCell: View {
     .help(profile.name)
     .accessibilityElement(children: .combine)
     .accessibilityLabel(isActive ? String(format: String(localized: "%@, current profile"), profile.name) : profile.name)
+    .accessibilityValue(isActivating ? String(localized: "Applying") : "")
   }
 }
 
@@ -1146,6 +1161,7 @@ private struct ProfileNameCell: View {
 private struct ProfileDetailPane: View {
   let profile: Profile?
   let isActive: Bool
+  let isActivating: Bool
   let isUpdating: Bool
   let sourceSummary: String
   let upstreamEndpointName: String?
@@ -1186,7 +1202,11 @@ private struct ProfileDetailPane: View {
         .lineLimit(2)
         .fixedSize(horizontal: false, vertical: true)
 
-      if isActive {
+      if isActivating {
+        ProgressView("Applying")
+          .progressViewStyle(.circular)
+          .controlSize(.small)
+      } else if isActive {
         Label("Current profile", systemImage: "checkmark.circle.fill")
           .font(.callout)
           .foregroundStyle(Color.accentColor)
@@ -1293,10 +1313,12 @@ struct AddSubscriptionSheet: View {
   @Environment(AppModel.self) private var appModel
   @Environment(ProfileCoordinator.self) private var profileCoordinator
   let onCancel: () -> Void
-  let onAdded: () -> Void
+  let onAdded: (_ profile: Profile, _ activated: Bool) -> Void
   @State private var subscriptionURL = ""
   @State private var upstreamEndpointID: UUID?
   @State private var attemptFailed = false
+  @State private var isSubmitting = false
+  @State private var importedProfile: Profile?
   @FocusState private var isURLFocused: Bool
 
   var body: some View {
@@ -1314,7 +1336,6 @@ struct AddSubscriptionSheet: View {
         TextField("Subscription URL", text: $subscriptionURL)
           .textFieldStyle(.roundedBorder)
           .focused($isURLFocused)
-          .disabled(profileCoordinator.isAddingSubscription)
           .onSubmit(addIfPossible)
 
         HStack(spacing: 10) {
@@ -1331,12 +1352,13 @@ struct AddSubscriptionSheet: View {
           .frame(maxWidth: 260)
         }
       }
+      .disabled(isAdding)
 
-      if profileCoordinator.isAddingSubscription {
+      if isAdding {
         HStack(spacing: 8) {
           ProgressView()
             .controlSize(.small)
-          Text("Fetching and validating subscription...")
+          Text(importedProfile == nil ? "Fetching and validating subscription..." : "Applying")
             .font(.caption)
             .foregroundStyle(.secondary)
         }
@@ -1356,34 +1378,45 @@ struct AddSubscriptionSheet: View {
         Spacer()
         Button(String(localized: "Cancel"), action: onCancel)
           .keyboardShortcut(.cancelAction)
-        Button(profileCoordinator.isAddingSubscription ? String(localized: "Adding") : String(localized: "Add"), action: addIfPossible)
+          .disabled(isSubmitting)
+        Button(isAdding ? String(localized: "Adding") : String(localized: "Add"), action: addIfPossible)
           .keyboardShortcut(.defaultAction)
           .disabled(!canAdd)
       }
     }
     .padding(20)
     .frame(width: 520)
+    .interactiveDismissDisabled(isSubmitting)
     .onAppear {
       isURLFocused = true
     }
+    .onDisappear { isSubmitting = false }
+  }
+
+  private var isAdding: Bool {
+    isSubmitting || profileCoordinator.isAddingSubscription
   }
 
   private var canAdd: Bool {
-    !subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      && !profileCoordinator.isAddingSubscription
+    !subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isAdding
   }
 
   private func addIfPossible() {
     guard canAdd else { return }
     let urlString = subscriptionURL
     attemptFailed = false
+    importedProfile = nil
+    isSubmitting = true
     Task { @MainActor in
-      let didAdd = await appModel.addSubscription(
+      let activated = await appModel.addSubscription(
         urlString: urlString,
-        upstreamEndpointID: upstreamEndpointID
+        upstreamEndpointID: upstreamEndpointID,
+        onImported: { importedProfile = $0 }
       )
-      if didAdd {
-        onAdded()
+      guard isSubmitting else { return }
+      isSubmitting = false
+      if let importedProfile {
+        onAdded(importedProfile, activated)
       } else {
         attemptFailed = true
       }
@@ -2974,9 +3007,10 @@ private struct OutboundProxyEndpointEditorFields: View {
 private struct ManualProxyProfileSheet: View {
   @Environment(AppModel.self) private var appModel
   let onCancel: () -> Void
-  let onSave: (OutboundProxyEndpoint, String?, String) -> Void
+  let onAdded: (Profile) -> Void
   @State private var profileName = ""
   @State private var draft = OutboundProxyEndpointDraft()
+  @State private var isSubmitting = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
@@ -3000,6 +3034,7 @@ private struct ManualProxyProfileSheet: View {
         .frame(maxWidth: .infinity, alignment: .leading)
       }
       .frame(maxHeight: 520)
+      .disabled(isSubmitting)
 
       if let error = appModel.lastError {
         GlobalErrorBanner(message: error, details: appModel.lastErrorDetails)
@@ -3010,19 +3045,30 @@ private struct ManualProxyProfileSheet: View {
         Spacer()
         Button(String(localized: "Cancel"), action: onCancel)
           .keyboardShortcut(.cancelAction)
-        Button(String(localized: "Add")) {
-          onSave(
-            draft.endpoint,
-            draft.suppliedPassword,
-            profileName.trimmingCharacters(in: .whitespacesAndNewlines)
-          )
+          .disabled(isSubmitting)
+        Button(isSubmitting ? String(localized: "Adding") : String(localized: "Add")) {
+          isSubmitting = true
+          Task { @MainActor in
+            var imported: Profile?
+            await appModel.addManualProxyProfile(
+              endpoint: draft.endpoint,
+              password: draft.suppliedPassword,
+              profileName: profileName.trimmingCharacters(in: .whitespacesAndNewlines),
+              onImported: { imported = $0 }
+            )
+            guard isSubmitting else { return }
+            isSubmitting = false
+            if let imported { onAdded(imported) }
+          }
         }
         .keyboardShortcut(.defaultAction)
-        .disabled(!canSave)
+        .disabled(!canSave || isSubmitting)
       }
     }
     .padding(20)
     .frame(width: 640)
+    .interactiveDismissDisabled(isSubmitting)
+    .onDisappear { isSubmitting = false }
   }
 
   private var canSave: Bool {

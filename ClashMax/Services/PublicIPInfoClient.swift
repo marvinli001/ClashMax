@@ -30,7 +30,7 @@ struct PublicIPInfoClient: PublicIPInfoFetching, Sendable {
   }
 
   var providers: [Provider]
-  var session: URLSession
+  var session: URLSession?
   var timeout: TimeInterval
   var userAgent: String
   var shuffleProviders: Bool
@@ -48,20 +48,23 @@ struct PublicIPInfoClient: PublicIPInfoFetching, Sendable {
     shuffleProviders: Bool = false
   ) {
     self.providers = providers
-    self.session = session ?? Self.makeSession(timeout: timeout)
+    self.session = session
     self.timeout = timeout
     self.userAgent = userAgent
     self.shuffleProviders = shuffleProviders
   }
 
   func fetchPublicIPInfo() async throws -> PublicIPInfo {
+    // A pooled HTTP connection can still use the previous exit after a node switch.
+    let probeSession = session ?? Self.makeSession(timeout: timeout)
+    defer { if session == nil { probeSession.finishTasksAndInvalidate() } }
     var failures: [String] = []
     let orderedProviders = shuffleProviders ? providers.shuffled() : providers
 
     for provider in orderedProviders {
       try Task.checkCancellation()
       do {
-        return try await fetch(from: provider, fetchedAt: Date())
+        return try await fetch(from: provider, session: probeSession, fetchedAt: Date())
       } catch {
         failures.append("\(provider.name): \(error.localizedDescription)")
       }
@@ -70,7 +73,7 @@ struct PublicIPInfoClient: PublicIPInfoFetching, Sendable {
     throw ClientError.allProvidersFailed(failures)
   }
 
-  private func fetch(from provider: Provider, fetchedAt: Date) async throws -> PublicIPInfo {
+  private func fetch(from provider: Provider, session: URLSession, fetchedAt: Date) async throws -> PublicIPInfo {
     var request = URLRequest(url: provider.url)
     request.httpMethod = "GET"
     request.timeoutInterval = timeout
