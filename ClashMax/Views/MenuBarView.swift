@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 enum MenuBarPanelLayout {
@@ -37,6 +38,7 @@ struct MenuBarView: View {
   @Environment(AppModel.self) private var appModel
   @Environment(RuntimeDataStore.self) private var runtimeData
   @Environment(AppUpdateController.self) private var appUpdateController
+  @State private var panelVisible = false
 
   var body: some View {
     let runtime = MenuBarRuntimePresentation(appModel: appModel)
@@ -70,11 +72,16 @@ struct MenuBarView: View {
       Divider()
 
       if runtime.showsTraffic {
-        MenuBarTrafficSection(
-          sample: runtimeData.trafficSample,
-          history: runtimeData.trafficHistory,
-          sampleCount: runtimeData.trafficSampleCount
-        )
+        if let traffic = MenuBarTrafficSection.live(in: runtimeData, panelVisible: panelVisible) {
+          traffic
+        } else {
+          // Keep the panel's intrinsic size without observing traffic or retaining animations.
+          VStack(spacing: 6) {
+            MenuBarInfoRow(title: String(localized: "Traffic"), value: "", systemImage: "arrow.up.arrow.down")
+            Color.clear.frame(height: MenuBarPanelLayout.trafficChartHeight)
+          }
+          .hidden()
+        }
 
         Divider()
       }
@@ -197,6 +204,7 @@ struct MenuBarView: View {
     }
     .padding(MenuBarPanelLayout.padding)
     .frame(width: MenuBarPanelLayout.width)
+    .background(MenuBarPanelVisibility(isVisible: $panelVisible))
   }
 
   private var activeProfileName: String {
@@ -682,6 +690,51 @@ struct MenuBarStatusMessage: View {
   }
 }
 
+// MenuBarExtra can keep its content mounted while the panel is ordered out.
+// Observe the hosting window itself, independently of the main window's scene phase.
+struct MenuBarPanelVisibility: NSViewRepresentable {
+  @Binding var isVisible: Bool
+
+  func makeNSView(context: Context) -> Probe { Probe() }
+
+  func updateNSView(_ view: Probe, context: Context) {
+    view.visibility = $isVisible
+  }
+
+  final class Probe: NSView {
+    var visibility: Binding<Bool>?
+    private var orderObservation: NSKeyValueObservation?
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      let center = NotificationCenter.default
+      center.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+      // Ordering the panel on screen can precede its first occlusion notification by several frames.
+      orderObservation = window?.observe(\.isVisible) { [weak self] _, _ in
+        self?.refreshVisibility()
+      }
+      if let window {
+        center.addObserver(self, selector: #selector(occlusionDidChange(_:)),
+                           name: NSWindow.didChangeOcclusionStateNotification, object: window)
+      }
+      refreshVisibility()
+    }
+
+    @objc private func occlusionDidChange(_ notification: Notification) {
+      refreshVisibility(checkOcclusion: true)
+    }
+
+    private nonisolated func refreshVisibility(checkOcclusion: Bool = false) {
+      // Window attachment can happen during a SwiftUI update. Read the final state next turn.
+      DispatchQueue.main.async { [weak self] in
+        guard let self, let visibility else { return }
+        let visible = window?.isVisible == true && (!checkOcclusion || window?.occlusionState.contains(.visible) == true)
+        if visibility.wrappedValue != visible { visibility.wrappedValue = visible }
+      }
+    }
+  }
+}
+
 struct MenuBarInfoRow: View {
   let title: String
   let value: String
@@ -718,6 +771,15 @@ struct MenuBarTrafficSection: View {
   let sample: TrafficSample
   let history: [TrafficSample]
   let sampleCount: Int
+
+  static func live(in runtimeData: RuntimeDataStore, panelVisible: Bool) -> Self? {
+    guard panelVisible else { return nil }
+    return Self(
+      sample: runtimeData.trafficSample,
+      history: runtimeData.trafficHistory,
+      sampleCount: runtimeData.trafficSampleCount
+    )
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {

@@ -235,7 +235,7 @@ struct ClashMaxApp: App {
   }
 }
 
-private struct MenuBarStatusLabel: View {
+struct MenuBarStatusLabel: View {
   let appModel: AppModel
   // Both types are @Observable, so SwiftUI tracks the property reads in `body`
   // directly off these plain references — no property wrapper needed.
@@ -248,15 +248,9 @@ private struct MenuBarStatusLabel: View {
 
   var body: some View {
     let runtime = MenuBarRuntimePresentation(appModel: appModel)
-    let trafficLines = MenuBarTrafficStatusLabel.lines(
-      speedVisible: appModel.menuBarTrafficSpeedVisible,
-      showsTraffic: runtime.showsTraffic,
-      hasTrafficData: !runtimeData.trafficHistory.isEmpty,
-      sample: runtimeData.trafficSample
-    )
 
     Group {
-      if let trafficLines {
+      if let trafficLines = trafficLines(for: runtime) {
         Image(nsImage: MenuBarStatusItemImage.render(
           lines: trafficLines,
           logo: NSImage(named: "ClashMaxMenuBarLogo")
@@ -277,6 +271,16 @@ private struct MenuBarStatusLabel: View {
     }
     .accessibilityLabel(Text("ClashMax \(runtime.title)"))
     .help(runtime.detail ?? runtime.title)
+  }
+
+  private func trafficLines(for runtime: MenuBarRuntimePresentation) -> MenuBarTrafficStatusLabel.Lines? {
+    // Avoid subscribing the icon-only label to every traffic sample.
+    guard appModel.menuBarTrafficSpeedVisible, runtime.showsTraffic else { return nil }
+    return MenuBarTrafficStatusLabel.lines(
+      showsTraffic: runtime.showsTraffic,
+      hasTrafficData: !runtimeData.trafficHistory.isEmpty,
+      sample: runtimeData.trafficSample
+    )
   }
 }
 
