@@ -235,7 +235,7 @@ struct ClashMaxApp: App {
   }
 }
 
-private struct MenuBarStatusLabel: View {
+struct MenuBarStatusLabel: View {
   let appModel: AppModel
   // Both types are @Observable, so SwiftUI tracks the property reads in `body`
   // directly off these plain references — no property wrapper needed.

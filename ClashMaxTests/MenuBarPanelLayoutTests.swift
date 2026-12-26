@@ -144,6 +144,69 @@ final class MenuBarPanelLayoutTests: XCTestCase {
     XCTAssertLessThanOrEqual(withManyGroups + 3 * 30, 776)
   }
 
+  func testPanelStopsObservingTrafficWhileHiddenAndReopensWithLatestSamples() async throws {
+    let data = RuntimeDataStore()
+    var visible = false
+    let probe = MenuBarPanelVisibility(isVisible: Binding(get: { visible }, set: { visible = $0 }))
+    let panel = NSPanel(
+      contentRect: NSRect(x: 0, y: 0, width: 80, height: 40),
+      styleMask: [.nonactivatingPanel], backing: .buffered, defer: false
+    )
+    panel.hidesOnDeactivate = false
+    panel.center()
+    panel.contentView = NSHostingView(rootView: probe)
+    defer { panel.orderOut(nil) }
+
+    func waitForVisibility(_ expected: Bool) async throws {
+      let deadline = ContinuousClock.now + .seconds(3)
+      while visible != expected, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      XCTAssertEqual(visible, expected)
+    }
+
+    panel.orderFrontRegardless()
+    try await waitForVisibility(true)
+    for cycle in 1...3 {
+      panel.orderOut(nil)
+      try await waitForVisibility(false)
+      let hidden = ObservationChangeCounter {
+        XCTAssertNil(MenuBarTrafficSection.live(in: data, panelVisible: visible))
+      }
+      for tick in 1...5 {
+        data.appendTrafficSample(TrafficSample(upload: cycle, download: tick))
+      }
+      XCTAssertEqual(hidden.count, 0)
+
+      panel.orderFrontRegardless()
+      panel.orderOut(nil)
+      panel.orderFrontRegardless()
+      try await waitForVisibility(true)
+      let section = try XCTUnwrap(MenuBarTrafficSection.live(in: data, panelVisible: visible))
+      XCTAssertEqual(section.sample, TrafficSample(upload: cycle, download: 5))
+      XCTAssertEqual(section.history, data.trafficHistory)
+      XCTAssertEqual(section.sampleCount, cycle * 5)
+    }
+  }
+
+  func testMenuBarSpeedSwitchControlsStatusLabelObservation() async throws {
+    let fixture = try Self.makeFixture()
+    defer { fixture.cleanup() }
+    let store = ProfileStore(paths: fixture.paths, keychain: InMemorySecretStore())
+    await store.waitForManifestLoad()
+    let model = makeAppModel(paths: fixture.paths, store: store, defaults: fixture.defaults)
+    model.tunnelCoreRunning = true
+    for enabled in [false, true, false] {
+      model.menuBarTrafficSpeedVisible = enabled
+      let changes = ObservationChangeCounter { [weak model] in
+        if let model { _ = MenuBarStatusLabel(appModel: model).body }
+      }
+      model.runtimeData.appendTrafficSample(TrafficSample(upload: 348, download: 2048))
+      XCTAssertEqual(changes.count > 0, enabled)
+      XCTAssertNotNil(MenuBarTrafficSection.live(in: model.runtimeData, panelVisible: true))
+    }
+  }
+
   func testTrafficSectionWithEmptySamplesFitsCompactLayout() {
     let view = MenuBarTrafficSection(sample: .zero, history: [], sampleCount: 0)
       .padding(MenuBarPanelLayout.padding)
