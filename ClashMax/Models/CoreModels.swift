@@ -2814,22 +2814,42 @@ struct ManagedRuleDisableMatcher: Codable, Equatable, Identifiable, Sendable {
     }
     return nil
   }
+}
+
+struct RuleDisableFilter {
+  private enum Matcher {
+    case contains(String)
+    case exact(String)
+    case regex(NSRegularExpression)
+  }
+
+  private let matchers: [Matcher]
+
+  init(_ overlay: RuleOverlaySettings) {
+    matchers = overlay.runtimeDisabledRuleMatchers.compactMap { matcher in
+      let pattern = matcher.normalizedPattern
+      switch matcher.mode {
+      case .contains: return .contains(pattern)
+      case .exact: return .exact(pattern)
+      case .regex:
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        return .regex(regex)
+      }
+    }
+  }
 
   func matches(_ rule: String) -> Bool {
-    guard validationError == nil else { return false }
+    guard !matchers.isEmpty else { return false }
     let rule = rule.trimmingCharacters(in: .whitespacesAndNewlines)
-    let pattern = normalizedPattern
-    switch mode {
-    case .contains:
-      return rule.range(of: pattern, options: [.caseInsensitive, .diacriticInsensitive]) != nil
-    case .exact:
-      return rule.compare(pattern, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-    case .regex:
-      guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-        return false
+    return matchers.contains { matcher in
+      switch matcher {
+      case let .contains(pattern):
+        return rule.range(of: pattern, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+      case let .exact(pattern):
+        return rule.compare(pattern, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+      case let .regex(regex):
+        return regex.firstMatch(in: rule, range: NSRange(rule.startIndex..., in: rule)) != nil
       }
-      let range = NSRange(rule.startIndex..<rule.endIndex, in: rule)
-      return regex.firstMatch(in: rule, range: range) != nil
     }
   }
 }
@@ -2910,10 +2930,6 @@ struct RuleOverlaySettings: Codable, Equatable, Sendable {
   var runtimeDisabledRuleMatchers: [ManagedRuleDisableMatcher] {
     guard enabled else { return [] }
     return disabledRuleMatchers.filter { $0.validationError == nil }
-  }
-
-  func disablesRule(_ rule: String) -> Bool {
-    runtimeDisabledRuleMatchers.contains { $0.matches(rule) }
   }
 
   /// How many discrete edits separate this overlay from `baseline`, for the draft editor's
@@ -5249,7 +5265,8 @@ enum RuntimeRuleCandidateBuilder {
     appendRuntimeRules(profileOverlay.runtimePrependRules, source: .profilePrepend, to: &candidates, nextIndex: &index)
     appendRuntimeRules(snippetOverlay.runtimePrependRules, source: .runtimeSnippetPrepend, to: &candidates, nextIndex: &index)
 
-    for rule in runtimeRules where !combinedOverlay.disablesRule(rule.raw) {
+    let disabled = RuleDisableFilter(combinedOverlay)
+    for rule in runtimeRules where !disabled.matches(rule.raw) {
       var runtimeRule = rule
       runtimeRule.index = index
       candidates.append(RuntimeRuleCandidate(rule: runtimeRule, source: .runtimeProfile))
