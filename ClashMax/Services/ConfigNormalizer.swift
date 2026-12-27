@@ -900,7 +900,8 @@ struct ConfigNormalizer {
   }
 
   private func mergedRules(existing: Any?, overlay: RuleOverlaySettings) -> [String] {
-    let profileRules = normalizedRuleList(from: existing).filter { !overlay.disablesRule($0) }
+    let disabled = RuleDisableFilter(overlay)
+    let profileRules = normalizedRuleList(from: existing).filter { !disabled.matches($0) }
     return overlay.runtimePrependRules
       + profileRules
       + overlay.runtimeAppendRules

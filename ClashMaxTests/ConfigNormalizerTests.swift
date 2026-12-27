@@ -4080,6 +4080,36 @@ final class ConfigNormalizerTests: XCTestCase {
     XCTAssertEqual(inboundPortRule.type, "IN-PORT")
   }
 
+  func testRuleCandidateBuilderFiltersOnlyMatchingRulesFromEnabledOverlays() {
+    let rules = [
+      "DOMAIN,keep.example,Proxy",
+      "DOMAIN,café.example,REJECT",
+      "  DOMAIN,exact.example,DIRECT  ",
+      "DOMAIN,exact.example,DIRECT2",
+      "DOMAIN,ads1.example,REJECT",
+      "DOMAIN,ads2.example,REJECT",
+      "MATCH,DIRECT",
+    ]
+    let candidates = RuntimeRuleCandidateBuilder.candidates(
+      globalOverlay: RuleOverlaySettings(enabled: true, disabledRuleMatchers: [
+        .init(mode: .contains, pattern: "CAFE"),
+        .init(mode: .exact, pattern: "domain,exact.example,direct"),
+      ]),
+      profileOverlay: RuleOverlaySettings(enabled: false, disabledRuleMatchers: [
+        .init(mode: .contains, pattern: "keep.example"),
+      ]),
+      snippetOverlay: RuleOverlaySettings(enabled: true, disabledRuleMatchers: [
+        .init(mode: .regex, pattern: "["),
+        .init(mode: .regex, pattern: ""),
+        .init(mode: .regex, pattern: #"^domain,ADS\d\.example,reject$"#),
+      ]),
+      runtimeRules: rules.enumerated().map { RuntimeRuleParser.parse(raw: $0.element, index: $0.offset + 1) }
+    )
+
+    XCTAssertEqual(candidates.map(\.rule.raw), [rules[0], rules[3], rules[6]])
+    XCTAssertEqual(candidates.map(\.rule.index), [1, 2, 3])
+  }
+
   func testRuleCandidateBuilderPreservesOverlaySources() throws {
     let globalOverlay = RuleOverlaySettings(
       enabled: true,
