@@ -30,8 +30,8 @@ struct RulesView: View {
   }
 
   var body: some View {
-    let rules = filteredRules
-    let selectedRules = rules.filter { selectedRuleIDs.contains($0.id) }
+    let rules = RuleSearchQuery(rawValue: searchText).filter(runtimeData.rules)
+    let selectedRules = selectedRuleIDs.isEmpty ? [] : rules.filter { selectedRuleIDs.contains($0.id) }
     AdaptivePage(title: "Rules") {
       EmptyView()
     } content: {
@@ -64,7 +64,7 @@ struct RulesView: View {
               selectedRuleDetail(rule, showsProvider: !showsProviderColumn)
             }
 
-            PageStatusFooter(text: ruleSummary)
+            PageStatusFooter(text: ruleSummary(visibleCount: rules.count))
           }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -249,7 +249,7 @@ struct RulesView: View {
     }
   }
 
-  private var ruleSummary: String {
+  private func ruleSummary(visibleCount: Int) -> String {
     if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       return String.localizedStringWithFormat(
         NSLocalizedString("%lld rules", comment: ""),
@@ -258,15 +258,9 @@ struct RulesView: View {
     }
     return String.localizedStringWithFormat(
       NSLocalizedString("%lld of %lld", comment: ""),
-      Int64(filteredRules.count),
+      Int64(visibleCount),
       Int64(runtimeData.rules.count)
     )
-  }
-
-  private var filteredRules: [RuntimeRule] {
-    let query = RuleSearchQuery(rawValue: searchText)
-    guard !query.isEmpty else { return runtimeData.rules }
-    return runtimeData.rules.filter { query.matches($0) }
   }
 }
 
@@ -304,7 +298,7 @@ private struct RuleSearchHelpPopover: View {
 }
 
 struct RuleSearchQuery {
-  let terms: [String]
+  private let terms: [String]
 
   init(rawValue: String) {
     terms = rawValue
@@ -313,36 +307,45 @@ struct RuleSearchQuery {
       .map(String.init)
   }
 
-  var isEmpty: Bool { terms.isEmpty }
+  func filter(_ rules: [RuntimeRule]) -> [RuntimeRule] {
+    var result = rules
+    for term in terms {
+      guard !result.isEmpty else { break }
+      // Thousands of rules often share only a handful of types, policies and providers.
+      // Reuse matches for this term only. Payloads and raw rules remain row-specific.
+      var matches: [String: Bool] = [:]
+      func cached(_ value: String, test: (String) -> Bool) -> Bool {
+        if let match = matches[value] { return match }
+        let match = test(value)
+        matches[value] = match
+        return match
+      }
 
-  func matches(_ rule: RuntimeRule) -> Bool {
-    terms.allSatisfy { term in
       let lowercased = term.lowercased()
-      if lowercased.hasPrefix("type=") {
-        return Self.typeMatches(rule.type, query: value(after: "type=", in: term))
-      }
       if lowercased.hasPrefix("policy=") {
-        return rule.policy.localizedCaseInsensitiveContains(value(after: "policy=", in: term))
+        let query = String(term.dropFirst("policy=".count))
+        result = result.filter { rule in cached(rule.policy) { $0.localizedCaseInsensitiveContains(query) } }
+      } else if lowercased.hasPrefix("provider=") {
+        let query = String(term.dropFirst("provider=".count))
+        result = result.filter { rule in cached(rule.providerName ?? "") { $0.localizedCaseInsensitiveContains(query) } }
+      } else {
+        let typeOnly = lowercased.hasPrefix("type=")
+        let query = typeOnly ? String(term.dropFirst("type=".count)) : term
+        result = result.filter { rule in
+          let typeMatches = cached(rule.type) { Self.typeMatches($0, query: query) }
+          if typeOnly || typeMatches { return typeMatches }
+          let provider = rule.providerName.map { "\($0) " } ?? ""
+          return "\(rule.type) \(rule.payload) \(rule.policy) \(provider)\(rule.raw)".localizedCaseInsensitiveContains(term)
+        }
       }
-      if lowercased.hasPrefix("provider=") {
-        return (rule.providerName ?? "").localizedCaseInsensitiveContains(value(after: "provider=", in: term))
-      }
-      return [rule.type, rule.payload, rule.policy, rule.providerName, rule.raw]
-        .compactMap(\.self)
-        .joined(separator: " ")
-        .localizedCaseInsensitiveContains(term)
-        || Self.typeMatches(rule.type, query: term)
     }
-  }
-
-  private func value(after prefix: String, in term: String) -> String {
-    String(term.dropFirst(prefix.count))
+    return result
   }
 
   /// A running core reports types camel-cased (`DomainSuffix`, `IPCIDR`) while the syntax help and
   /// the config write `DOMAIN-SUFFIX`, so both sides drop their separators before the substring
   /// match. The core also folds `IP-CIDR6` into `IPCIDR`, which only the canonical form equates.
-  static func typeMatches(_ ruleType: String, query: String) -> Bool {
+  private static func typeMatches(_ ruleType: String, query: String) -> Bool {
     // An empty value matches nothing, like the other `key=` filters.
     let query = RuntimeRuleTypeName.normalized(query)
     guard !query.isEmpty else { return false }
