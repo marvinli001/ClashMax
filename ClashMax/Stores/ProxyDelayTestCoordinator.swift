@@ -159,11 +159,12 @@ final class ProxyDelayTestCoordinator {
     from groups: [ProxyGroup],
     nodeKey proxyNodeKey: (_ group: ProxyGroup, _ node: ProxyNode) -> ProxyNodeKey
   ) -> [ProxyNodeKey: ProxyDelayState] {
-    pruneExpiredDelayStates()
+    let latest = latestDelayEntries { $0.nodeIdentity }
+    guard !latest.isEmpty else { return [:] }
     return groups.reduce(into: [ProxyNodeKey: ProxyDelayState]()) { result, group in
       for node in group.nodes {
         let key = proxyNodeKey(group, node)
-        if let entry = latestDelayCacheEntry(matching: key) {
+        if let entry = latest[key.nodeIdentity] {
           result[key] = entry.state
         }
       }
@@ -178,19 +179,17 @@ final class ProxyDelayTestCoordinator {
     activeProfileID: String?
   ) -> [ProxyProvider] {
     guard !providers.isEmpty else { return providers }
-    pruneExpiredDelayStates()
+    let latest = latestDelayEntries { key -> ProviderNodeIdentity? in
+      guard key.profileID == activeProfileID, let provider = key.providerName else { return nil }
+      return ProviderNodeIdentity(provider: provider, node: key.nodeName)
+    }
+    guard !latest.isEmpty else { return providers }
     return providers.map { provider in
       guard let providerName = provider.name.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyString
       else { return provider }
       var provider = provider
       provider.proxies = provider.proxies.map { node in
-        guard let entry = latestProviderDelayCacheEntry(
-          providerName: providerName,
-          nodeName: node.name,
-          profileID: activeProfileID
-        ) else {
-          return node
-        }
+        guard let entry = latest[ProviderNodeIdentity(provider: providerName, node: node.name)] else { return node }
         var node = node
         node.delayState = entry.state
         if let delay = entry.state.measuredDelay, node.delay == nil {
@@ -948,32 +947,19 @@ final class ProxyDelayTestCoordinator {
     applyDelayStates(updates)
   }
 
-  private func latestDelayCacheEntry(matching key: ProxyNodeKey) -> ProxyDelayCacheEntry? {
-    delayStateCache
-      .filter { cachedKey, _ in
-        cachedKey.matchesNodeIdentity(of: key)
-      }
-      .max { lhs, rhs in
-        lhs.value.recordedAt < rhs.value.recordedAt
-      }?
-      .value
-  }
-
-  private func latestProviderDelayCacheEntry(
-    providerName: String,
-    nodeName: String,
-    profileID: String?
-  ) -> ProxyDelayCacheEntry? {
-    delayStateCache
-      .filter { key, _ in
-        key.profileID == profileID
-          && key.providerName == providerName
-          && key.nodeName == nodeName
-      }
-      .max { lhs, rhs in
-        lhs.value.recordedAt < rhs.value.recordedAt
-      }?
-      .value
+  // Reloads collapse test URLs, and provider nodes also span groups. Index once per
+  // collection so each restore sees the latest live results without rescanning for every node.
+  private func latestDelayEntries<Key: Hashable>(
+    by identity: (ProxyNodeKey) -> Key?
+  ) -> [Key: ProxyDelayCacheEntry] {
+    pruneExpiredDelayStates()
+    var latest: [Key: ProxyDelayCacheEntry] = [:]
+    for (key, entry) in delayStateCache {
+      guard let id = identity(key) else { continue }
+      if let current = latest[id], current.recordedAt >= entry.recordedAt { continue }
+      latest[id] = entry
+    }
+    return latest
   }
 }
 
@@ -1056,11 +1042,20 @@ private enum ProxyDelayBatchItemOutcome: Sendable {
   case failure(ProxyDelayFailureKind, String)
 }
 
+private struct DelayNodeIdentity: Hashable {
+  let profileID: String?
+  let group: String
+  let node: String
+  let provider: String?
+}
+
+private struct ProviderNodeIdentity: Hashable {
+  let provider: String
+  let node: String
+}
+
 private extension ProxyNodeKey {
-  func matchesNodeIdentity(of other: ProxyNodeKey) -> Bool {
-    profileID == other.profileID
-      && groupName == other.groupName
-      && nodeName == other.nodeName
-      && providerName == other.providerName
+  var nodeIdentity: DelayNodeIdentity {
+    DelayNodeIdentity(profileID: profileID, group: groupName, node: nodeName, provider: providerName)
   }
 }

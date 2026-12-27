@@ -116,6 +116,42 @@ final class ProxyDelayTestCoordinatorTests: XCTestCase {
     XCTAssertTrue(cached.values.allSatisfy { $0 == .measured(20) })
   }
 
+  func testReloadRestoresLatestDelayPerGroupAndAcrossGroupsForTheSameProvider() async throws {
+    let ping = GatedPingTester(instantHost: hostName(for: 0), startsOpen: true)
+    let coordinator = makeCoordinator(pingTester: ping).coordinator
+    let profile = UUID()
+    let group = makeGroup(name: "A", nodeCount: 1)
+    let node = group.nodes[0]
+    let key = ProxyNodeKey(profileID: profile, groupName: group.name, nodeName: node.name, providerName: "Remote")
+
+    func record(_ key: ProxyNodeKey, host: Int) async {
+      var item = makeItems(for: group)[0]
+      item.nodeKey = key
+      item.groupName = key.groupName
+      item.nativePingHost = hostName(for: host)
+      coordinator.startBatch(items: [item], apiClient: unusedAPIClient, settings: nativePing)
+      await waitUntil { !coordinator.isBatchTaskActive }
+    }
+
+    await record(key, host: 0)
+    var custom = key
+    custom.testURL = "https://probe.invalid/check"
+    await record(custom, host: 1)
+    var otherGroup = key
+    otherGroup.groupName = "B"
+    await record(otherGroup, host: 0)
+    var otherProfile = key
+    otherProfile.profileID = UUID().uuidString
+    await record(otherProfile, host: 1)
+
+    XCTAssertEqual(coordinator.delayStateMap(from: [group]) { _, _ in key }, [key: .measured(20)])
+    let provider = ProxyProvider(name: "Remote", type: "http", proxies: [node])
+    let unrelated = ProxyProvider(name: "Other", type: "http", proxies: [node])
+    let restored = coordinator.providersPreservingKnownDelayStates([provider, unrelated], activeProfileID: profile.uuidString)
+    XCTAssertEqual(restored[0].proxies[0].delayState, .measured(10))
+    XCTAssertEqual(restored[1], unrelated)
+  }
+
   func testCancelAllDropsARunningBatchButKeepsAFinishedOnesProgress() async throws {
     let held = GatedPingTester(instantHost: nil)
     let fixture = makeCoordinator(pingTester: held)
