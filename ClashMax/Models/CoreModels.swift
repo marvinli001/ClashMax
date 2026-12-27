@@ -5733,20 +5733,11 @@ struct RoutingSimulationRequest: Identifiable, Equatable, Sendable {
 }
 
 struct RuleExplanationBuilder: Sendable {
+  private typealias Evaluation = (input: RuleMatchSimulationInput, outcome: RuleMatchSimulationOutcome)
   private let simulator = RuleMatchSimulator()
 
   func explanation(for connection: ConnectionSnapshot, rules: [RuntimeRule]) -> RuleExplanation {
-    let inputs = simulationInputs(for: connection)
-    let fallbackInput = inputs.first ?? RuleMatchSimulationInput(destination: connection.host)
-    let ruleCandidates = RuntimeRuleCandidateBuilder.runtimeCandidates(runtimeRules: rules)
-    let evaluated = inputs.map { input in
-      (input: input, outcome: simulator.simulate(input: input, candidates: ruleCandidates).outcome)
-    }
-    let selected = selectedEvaluation(from: evaluated)
-      ?? (
-        input: fallbackInput,
-        outcome: simulator.simulate(input: fallbackInput, candidates: ruleCandidates).outcome
-      )
+    let selected = selectedEvaluation(for: connection, rules: rules)
     let matchedPolicy: String?
     switch selected.outcome {
     case let .matched(rule):
@@ -5768,34 +5759,27 @@ struct RuleExplanationBuilder: Sendable {
     )
   }
 
-  private func selectedEvaluation(
-    from evaluations: [(input: RuleMatchSimulationInput, outcome: RuleMatchSimulationOutcome)]
-  ) -> (input: RuleMatchSimulationInput, outcome: RuleMatchSimulationOutcome)? {
-    if let specificMatch = evaluations.first(where: { evaluation in
-      if case let .matched(rule) = evaluation.outcome {
-        return rule.type.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() != "MATCH"
+  private func selectedEvaluation(for connection: ConnectionSnapshot, rules: [RuntimeRule]) -> Evaluation {
+    let inputs = simulationInputs(for: connection)
+    let candidates = RuntimeRuleCandidateBuilder.runtimeCandidates(runtimeRules: rules)
+    var mihomoOnly: Evaluation?
+    var catchAll: Evaluation?
+    // Only a specific match is final. A later address or process can still beat either fallback.
+    for input in inputs {
+      let outcome = simulator.simulate(input: input, candidates: candidates).outcome
+      switch outcome {
+      case let .matched(rule):
+        if rule.type.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() != "MATCH" {
+          return (input, outcome)
+        }
+        if catchAll == nil { catchAll = (input, outcome) }
+      case .mihomoOnly:
+        if mihomoOnly == nil { mihomoOnly = (input, outcome) }
+      case .noMatch:
+        continue
       }
-      return false
-    }) {
-      return specificMatch
     }
-    if let mihomoOnly = evaluations.first(where: { evaluation in
-      if case .mihomoOnly = evaluation.outcome {
-        return true
-      }
-      return false
-    }) {
-      return mihomoOnly
-    }
-    if let matchFallback = evaluations.first(where: { evaluation in
-      if case .matched = evaluation.outcome {
-        return true
-      }
-      return false
-    }) {
-      return matchFallback
-    }
-    return evaluations.first
+    return mihomoOnly ?? catchAll ?? (inputs.first ?? RuleMatchSimulationInput(destination: connection.host), .noMatch)
   }
 
   private func simulationInputs(for connection: ConnectionSnapshot) -> [RuleMatchSimulationInput] {
