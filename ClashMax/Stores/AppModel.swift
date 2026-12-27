@@ -6105,6 +6105,7 @@ final class AppModel {
       guard let self else { return }
       var failures: [(String, String)] = []
       defer {
+        self.providerAnalytics.flushPendingAttempts()
         if self.proxyProviderBatchUpdateToken == token {
           self.proxyProviderBatchUpdateTask = nil
           self.proxyProviderBatchUpdateToken = nil
@@ -6112,27 +6113,27 @@ final class AppModel {
         }
       }
       for provider in providers {
+        let failure: String?
         do {
           try await apiClient.updateProxyProvider(named: provider.name)
-          providerAnalytics.recordUpdateAttempt(
-            profileID: analyticsProfileID,
-            kind: .proxy,
-            providerName: provider.name,
-            succeeded: true
-          )
+          failure = nil
         } catch is CancellationError {
           return
         } catch {
           let message = UserFacingError.message(for: error)
-          providerAnalytics.recordUpdateAttempt(
-            profileID: analyticsProfileID,
-            kind: .proxy,
-            providerName: provider.name,
-            succeeded: false,
-            errorMessage: message
-          )
+          failure = message
           failures.append((provider.name, message))
         }
+        guard !Task.isCancelled else { return }
+        guard let analyticsProfileID, profileStore.profiles.contains(where: { $0.id == analyticsProfileID }) else { continue }
+        providerAnalytics.recordUpdateAttempt(
+          profileID: analyticsProfileID,
+          kind: .proxy,
+          providerName: provider.name,
+          succeeded: failure == nil,
+          errorMessage: failure,
+          isBatchUpdate: true
+        )
       }
       guard proxyProviderBatchUpdateToken == token, !Task.isCancelled else { return }
       if !failures.isEmpty {
@@ -6205,6 +6206,7 @@ final class AppModel {
       guard let self else { return }
       var failures: [(String, String)] = []
       defer {
+        self.providerAnalytics.flushPendingAttempts()
         if self.ruleProviderBatchUpdateToken == token {
           self.ruleProviderBatchUpdateTask = nil
           self.ruleProviderBatchUpdateToken = nil
@@ -6212,27 +6214,27 @@ final class AppModel {
         }
       }
       for provider in providers {
+        let failure: String?
         do {
           try await apiClient.updateRuleProvider(named: provider.name)
-          providerAnalytics.recordUpdateAttempt(
-            profileID: analyticsProfileID,
-            kind: .rule,
-            providerName: provider.name,
-            succeeded: true
-          )
+          failure = nil
         } catch is CancellationError {
           return
         } catch {
           let message = UserFacingError.message(for: error)
-          providerAnalytics.recordUpdateAttempt(
-            profileID: analyticsProfileID,
-            kind: .rule,
-            providerName: provider.name,
-            succeeded: false,
-            errorMessage: message
-          )
+          failure = message
           failures.append((provider.name, message))
         }
+        guard !Task.isCancelled else { return }
+        guard let analyticsProfileID, profileStore.profiles.contains(where: { $0.id == analyticsProfileID }) else { continue }
+        providerAnalytics.recordUpdateAttempt(
+          profileID: analyticsProfileID,
+          kind: .rule,
+          providerName: provider.name,
+          succeeded: failure == nil,
+          errorMessage: failure,
+          isBatchUpdate: true
+        )
       }
       guard ruleProviderBatchUpdateToken == token, !Task.isCancelled else { return }
       if !failures.isEmpty {
@@ -7581,6 +7583,7 @@ final class AppModel {
     ruleProviderBatchUpdateTask?.cancel()
     ruleProviderBatchUpdateTask = nil
     ruleProviderBatchUpdateToken = nil
+    providerAnalytics.flushPendingAttempts()
     for id in ruleProviderUpdatesInFlight {
       setRuleProvider(id, updateInFlight: false)
     }
