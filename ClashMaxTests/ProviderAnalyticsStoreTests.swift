@@ -69,6 +69,35 @@ final class ProviderAnalyticsStoreTests: XCTestCase {
     XCTAssertEqual(summary.rows.first?.successRate, 0.5)
   }
 
+  func testBatchAttemptsAreVisibleImmediatelyAndPersistTogetherOnFlush() throws {
+    let paths = try Self.makeRuntimePaths()
+    let store = ProviderAnalyticsStore(paths: paths)
+    let id = UUID()
+    store.recordUpdateAttempt(profileID: id, kind: .proxy, providerName: "A", succeeded: true, isBatchUpdate: true)
+    store.recordUpdateAttempt(profileID: id, kind: .proxy, providerName: "B", succeeded: false, isBatchUpdate: true)
+
+    XCTAssertEqual(store.records.flatMap(\.attempts).map(\.succeeded), [true, false])
+    XCTAssertFalse(FileManager.default.fileExists(atPath: paths.providerAnalyticsURL.path))
+    store.flushPendingAttempts()
+    XCTAssertEqual(ProviderAnalyticsStore(paths: paths).records.flatMap(\.attempts).map(\.succeeded), [true, false])
+  }
+
+  func testSlowBatchCheckpointsWithoutWaitingForCompletion() async throws {
+    let paths = try Self.makeRuntimePaths()
+    let store = ProviderAnalyticsStore(paths: paths)
+    let id = UUID()
+    store.recordUpdateAttempt(profileID: id, kind: .rule, providerName: "A", succeeded: true, isBatchUpdate: true)
+    for _ in 0..<100 {
+      if FileManager.default.fileExists(atPath: paths.providerAnalyticsURL.path) { break }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertEqual(ProviderAnalyticsStore(paths: paths).records.first?.attempts.count, 1)
+
+    store.recordUpdateAttempt(profileID: id, kind: .rule, providerName: "A", succeeded: false, isBatchUpdate: true)
+    store.recordUpdateAttempt(profileID: id, kind: .rule, providerName: "A", succeeded: true)
+    XCTAssertEqual(ProviderAnalyticsStore(paths: paths).records.first?.attempts.count, 3)
+  }
+
   func testRecentFailureAndCountDeltaUseLatestSnapshots() throws {
     let paths = try Self.makeRuntimePaths()
     let profileID = UUID()
@@ -249,11 +278,13 @@ final class ProviderAnalyticsStoreTests: XCTestCase {
     let deletedID = UUID()
     let store = ProviderAnalyticsStore(paths: paths)
     store.recordUpdateAttempt(profileID: keptID, kind: .proxy, providerName: "Kept", succeeded: true)
-    store.recordUpdateAttempt(profileID: deletedID, kind: .rule, providerName: "Deleted", succeeded: false)
+    store.recordUpdateAttempt(profileID: deletedID, kind: .rule, providerName: "Deleted", succeeded: false, isBatchUpdate: true)
 
     store.prune(validProfileIDs: [keptID])
+    store.flushPendingAttempts()
 
     XCTAssertEqual(store.records.map(\.profileID), [keptID])
+    XCTAssertEqual(ProviderAnalyticsStore(paths: paths).records.map(\.profileID), [keptID])
   }
 
   private static func makeRuntimePaths() throws -> RuntimePaths {

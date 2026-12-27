@@ -17,6 +17,7 @@ final class ProviderAnalyticsStore {
 
   private let fileURL: URL
   private let fileManager: FileManager
+  @ObservationIgnored private var pendingBatchSave: Task<Void, Never>?
 
   init(paths: RuntimePaths, fileManager: FileManager = .default) {
     fileURL = paths.providerAnalyticsURL
@@ -30,7 +31,8 @@ final class ProviderAnalyticsStore {
     providerName: String,
     succeeded: Bool,
     errorMessage: String? = nil,
-    at date: Date = Date()
+    at date: Date = Date(),
+    isBatchUpdate: Bool = false
   ) {
     guard let profileID, let providerName = normalizedProviderName(providerName) else { return }
     let attempt = ProviderUpdateAttempt(
@@ -45,6 +47,18 @@ final class ProviderAnalyticsStore {
       record.attempts.append(attempt)
       record.attempts = Array(record.attempts.suffix(Self.retainedAttemptCount))
     }
+    guard isBatchUpdate else { return persist() }
+    // Start the interval at the first result so a slow batch cannot postpone saving indefinitely.
+    guard pendingBatchSave == nil else { return }
+    pendingBatchSave = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .milliseconds(250))
+      guard !Task.isCancelled else { return }
+      self?.flushPendingAttempts()
+    }
+  }
+
+  func flushPendingAttempts() {
+    guard pendingBatchSave != nil else { return }
     persist()
   }
 
@@ -179,6 +193,8 @@ final class ProviderAnalyticsStore {
   }
 
   private func persist() {
+    pendingBatchSave?.cancel()
+    pendingBatchSave = nil
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     encoder.dateEncodingStrategy = .iso8601
