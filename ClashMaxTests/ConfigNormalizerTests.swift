@@ -4237,6 +4237,29 @@ final class ConfigNormalizerTests: XCTestCase {
     XCTAssertEqual(matchRule.type, "MATCH")
   }
 
+  func testRuleExplanationPrefersFirstSpecificInputOverEarlierFallbacks() {
+    let builder = RuleExplanationBuilder()
+    let connection = ConnectionSnapshot(
+      id: "named", network: "tcp", host: "api.example.com", remoteDestinationIP: "192.0.2.1",
+      upload: 0, download: 0, chain: ["Proxy"], rule: "DomainSuffix"
+    )
+    let ip = RuntimeRule(index: 1, type: "IPCIDR", payload: "192.0.2.0/24", policy: "DIRECT")
+    let domain = RuntimeRule(index: 2, type: "DomainSuffix", payload: "example.com", policy: "Proxy")
+    let both = builder.explanation(for: connection, rules: [ip, domain])
+    XCTAssertEqual(both.localOutcome, .matched(domain))
+    XCTAssertEqual(both.simulationInput.destination, "api.example.com")
+
+    for fallback in [
+      RuntimeRule(index: 2, type: "Match", payload: "", policy: "Fallback"),
+      RuntimeRule(index: 2, type: "RuleSet", payload: "Remote", policy: "Proxy"),
+    ] {
+      let result = builder.explanation(for: connection, rules: [ip, fallback])
+      XCTAssertEqual(result.localOutcome, .matched(ip))
+      XCTAssertEqual(result.simulationInput.destination, "192.0.2.1")
+      XCTAssertEqual(result.chosenPolicy, "DIRECT")
+    }
+  }
+
   /// Mihomo reports `chains` outbound-first, so when the local simulator cannot place the rule the
   /// policy it chose is the end of the chain (the group the rule named), not the node at its start.
   func testRuleExplanationFallbackPolicyIsTheRulesGroupNotTheExitNode() {
