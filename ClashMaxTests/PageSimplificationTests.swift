@@ -399,8 +399,7 @@ final class PageSimplificationTests: XCTestCase {
     let rules = [suffix, domain, cidr, previewCIDR6]
 
     func search(_ text: String) -> [Int] {
-      let query = RuleSearchQuery(rawValue: text)
-      return rules.filter { query.matches($0) }.map(\.index)
+      RuleSearchQuery(rawValue: text).filter(rules).map(\.index)
     }
 
     XCTAssertEqual(search("type=DOMAIN-SUFFIX"), [0])
@@ -418,6 +417,26 @@ final class PageSimplificationTests: XCTestCase {
     XCTAssertEqual(search("DOMAIN-SUFFIX"), [0])
     XCTAssertEqual(search("type=DOMAIN-SUFFIX policy=DIRECT"), [0])
     XCTAssertEqual(search("type=DOMAIN-SUFFIX policy=Proxy"), [])
+  }
+
+  func testRuleSearchKeepsRepeatedTypesInOrderAndChecksEachTermsOwnField() {
+    let rules = [
+      RuntimeRule(index: 1, type: "DomainSuffix", payload: "a.example", policy: "DIRECT", providerName: "Local"),
+      RuntimeRule(index: 2, type: "DomainSuffix", payload: "b.example", policy: "DIRECT", providerName: "Remote"),
+      RuntimeRule(index: 3, type: "DomainSuffix", payload: "a.example", policy: "Proxy", providerName: "Local"),
+      RuntimeRule(index: 4, type: "DomainSuffix", payload: "c.example", policy: "DIRECT", raw: "custom"),
+    ]
+    func search(_ text: String) -> [Int] {
+      RuleSearchQuery(rawValue: text).filter(rules).map(\.index)
+    }
+
+    XCTAssertEqual(search(" \t "), [1, 2, 3, 4])
+    XCTAssertEqual(search("a.example"), [1, 3])
+    XCTAssertEqual(search("custom"), [4])
+    XCTAssertEqual(search("TYPE=domain_suffix PROVIDER=loc Policy=dir"), [1])
+    XCTAssertEqual(search("type=domain type=ip"), [])
+    XCTAssertEqual(search("domain-suffix local"), [1, 3])
+    XCTAssertEqual(search("provider="), [])
   }
 
   // MARK: - Connections
