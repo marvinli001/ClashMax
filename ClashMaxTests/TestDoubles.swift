@@ -339,6 +339,7 @@ final class RecordingTransparentProxyManager: TransparentProxyManaging {
   var lastDisconnectErrorMessage: String?
   var onStart: (() -> Void)?
   var onStop: (() -> Void)?
+  private(set) var setupPermissions: [Bool] = []
   private(set) var startConfigurations: [NetworkExtensionRuntimeConfiguration] = []
   private(set) var statusIdentifiers: [String] = []
   private(set) var stopIdentifiers: [String] = []
@@ -363,7 +364,8 @@ final class RecordingTransparentProxyManager: TransparentProxyManaging {
     legacyCleanupIdentifiers.append(identifier)
   }
 
-  func startProxy(configuration: NetworkExtensionRuntimeConfiguration) async throws -> NetworkExtensionTunnelStatus {
+  func startProxy(configuration: NetworkExtensionRuntimeConfiguration, allowSetup: Bool) async throws -> NetworkExtensionTunnelStatus {
+    setupPermissions.append(allowSetup)
     startConfigurations.append(configuration)
     onStart?()
     if let startError {

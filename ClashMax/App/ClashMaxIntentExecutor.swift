@@ -70,6 +70,7 @@ protocol ClashMaxIntentControlling: AnyObject {
   /// The running core's groups; empty whenever the core is not running.
   var intentProxyGroups: [ProxyGroup] { get }
 
+  func cancelLaunchConnection()
   func start()
   func stop()
   func restart()
@@ -114,6 +115,7 @@ struct ClashMaxIntentExecutor {
   }
 
   func stop() async throws -> String {
+    controller.cancelLaunchConnection()
     if controller.intentLifecyclePhase == .stopped {
       return String(localized: "ClashMax is already stopped.")
     }

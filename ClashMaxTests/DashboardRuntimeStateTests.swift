@@ -56,18 +56,22 @@ final class DashboardRuntimeStateTests: XCTestCase {
     try Self.writeProxyConfig(named: "Example", to: source)
     _ = try await store.importLocalConfig(from: source)
     var bundledCoreLookups = 0
-    let model = try AppModel(
+    let defaults = try Self.makeIsolatedDefaults()
+    defaults.set(true, forKey: PersistedSettingsStore.autoConnectOnLaunchDefaultsKey)
+    let model = AppModel(
       paths: paths,
       isVisualFixture: true,
       profileStore: store,
       coreController: .visualFixture(status: .stopped),
-      defaults: Self.makeIsolatedDefaults(),
+      defaults: defaults,
       bundledCoreURLProvider: {
         bundledCoreLookups += 1
         throw AppError.missingBundledCore
       }
     )
     model.profilePreviewGroups = [ProxyGroup(name: "Example", type: "select", selected: "DIRECT", nodes: [ProxyNode(name: "DIRECT", type: "direct", delay: nil, isSelectable: true)])]
+    model.handleProcessLaunch(event: nil, warmupAllowed: true)
+    XCTAssertNil(model.launchConnectionTask)
     model.warmPreviewRuntimeOnLaunch()
     try await Task.sleep(for: .milliseconds(120))
     XCTAssertEqual(bundledCoreLookups, 0)
@@ -2921,6 +2925,13 @@ final class DashboardRuntimeStateTests: XCTestCase {
     )
 
     XCTAssertFalse(model.launchSettings.launchAtLogin)
+    XCTAssertFalse(model.launchSettings.autoConnectOnLaunch)
+    model.settings.setAutoConnectOnLaunch(true)
+    XCTAssertTrue(model.launchSettings.autoConnectOnLaunch)
+    XCTAssertFalse(model.launchSettings.silentStart)
+    XCTAssertFalse(model.launchSettings.launchAtLogin)
+    XCTAssertEqual(service.registerCount, 0)
+    XCTAssertNil(model.launchConnectionTask)
 
     await model.updateLaunchAtLogin(true)
     XCTAssertEqual(service.registerCount, 1)
@@ -2939,6 +2950,489 @@ final class DashboardRuntimeStateTests: XCTestCase {
       defaults: defaults
     )
     XCTAssertTrue(reloaded.launchSettings.silentStart)
+    reloaded.refreshLaunchSettings()
+    XCTAssertTrue(reloaded.launchSettings.autoConnectOnLaunch)
+    reloaded.settings.setAutoConnectOnLaunch(false)
+    XCTAssertTrue(reloaded.launchSettings.launchAtLogin)
+    XCTAssertTrue(reloaded.launchSettings.silentStart)
+    XCTAssertFalse(reloaded.launchSettings.autoConnectOnLaunch)
+    defaults.removeObject(forKey: PersistedSettingsStore.autoConnectOnLaunchDefaultsKey)
+    model.refreshLaunchSettings()
+    XCTAssertFalse(model.launchSettings.autoConnectOnLaunch)
+    XCTAssertTrue(SettingsSearchEntry.all.contains(.init(category: .general, title: "Auto-Connect on Launch")))
+  }
+
+  private struct LaunchFixture {
+    let model: AppModel
+    let launcher: CountingProcessLauncher
+    let validator: RecordingRuntimeConfigValidator
+    let runner: GateableCommandRunner
+    let helper: ReadyTunnelHelperTransport
+    let service: StaticHelperService
+    let requester: StaticSystemExtensionRequester
+    let manager: RecordingTransparentProxyManager
+    let monitor: ManualNetworkEnvironmentMonitor
+    let disk: BlockingProfileManifestLoadDiskIO?
+
+    @MainActor
+    func launch(event: NSAppleEventDescriptor? = nil) async {
+      model.handleProcessLaunch(event: event, warmupAllowed: true)
+      await model.launchConnectionTask?.value
+    }
+  }
+
+  private func makeLaunchFixture(
+    mode: ProxyRoutingMode = .systemProxy,
+    enabled: Bool = true,
+    silent: Bool = false,
+    hasProfile: Bool = true,
+    blockManifest: Bool = false,
+    missingCore: Bool = false,
+    validation: Result<Void, Error> = .success(()),
+    readiness: CoreReadinessProbing = RecordingCoreReadinessProbe(),
+    provider: any CurrentNetworkProviding = StaticCurrentNetworkProvider(ssid: nil),
+    helperStatus: SMAppService.Status = .enabled,
+    recovery: (@MainActor (UserDefaults, GateableCommandRunner) async throws -> SystemProxyController)? = nil
+  ) async throws -> LaunchFixture {
+    let paths = try Self.makeRuntimePaths()
+    addTeardownBlock { try? FileManager.default.removeItem(at: paths.appSupport) }
+    let defaults = try Self.makeIsolatedDefaults()
+    let login = FakeLoginItemService(status: .notRegistered)
+    let settings = PersistedSettingsStore(loginItemService: login, defaults: defaults)
+    settings.setAutoConnectOnLaunch(enabled)
+    settings.setSilentStart(silent)
+    settings.proxyRoutingMode = mode
+    let original = ProfileStore(paths: paths, keychain: InMemorySecretStore())
+    if hasProfile {
+      let source = paths.appSupport.appendingPathComponent("source.yaml")
+      try Self.writeProxyConfig(named: "Example", to: source)
+      let profile = try await original.importLocalConfig(from: source)
+      ProxyPreviewStore(defaults: defaults).storeSelections(["Proxy": "DIRECT"], for: profile.id)
+    }
+    let disk = blockManifest ? BlockingProfileManifestLoadDiskIO(
+      manifest: ProfileManifest(profiles: original.profiles, activeProfileID: original.activeProfileID)
+    ) : nil
+    let io: any ProfileDiskStoring = if let disk { disk } else { ProfileDiskIO() }
+    let store = ProfileStore(paths: paths, keychain: InMemorySecretStore(), diskIO: io)
+    let launcher = CountingProcessLauncher()
+    let validator = RecordingRuntimeConfigValidator(result: validation)
+    let runner = GateableCommandRunner(outputs: Self.defaultNetworkSetupOutputs())
+    let proxy = try await recovery?(defaults, runner) ?? SystemProxyController(commandRunner: runner)
+    let helper = ReadyTunnelHelperTransport()
+    let service = StaticHelperService(status: helperStatus)
+    let requester = StaticSystemExtensionRequester(snapshots: [
+      SystemExtensionSnapshot(isEnabled: true, isAwaitingUserApproval: false, isUninstalling: false),
+    ])
+    let manager = RecordingTransparentProxyManager()
+    let monitor = ManualNetworkEnvironmentMonitor()
+    let client = RecordingMihomoController(proxyGroupsResponse: [], testDelayResult: 0)
+    let model = AppModel(
+      paths: paths, profileStore: store,
+      coreController: CoreProcessController(
+        launcher: launcher, validator: validator, readinessProbe: readiness,
+        reaper: RecordingCoreProcessReaper(), portChecker: EmptyRuntimePortChecker()
+      ),
+      systemProxyController: proxy,
+      helperClient: TunnelHelperClient(
+        transport: helper, service: service, fingerprintProvider: StaticFingerprintProvider(fingerprint: "test"),
+        registrationRecordStore: InMemoryHelperRegistrationRecordStore(storedFingerprint: "test")
+      ),
+      installLocationInspector: StubInstallLocationInspector(issue: nil),
+      networkExtensionController: NetworkExtensionController(
+        systemExtensionRequester: requester, transparentProxyManager: manager,
+        launchServicesRegistrar: RecordingLaunchServicesRegistrar(),
+        diagnosticsURL: paths.runtime.appendingPathComponent("diagnostics.json")
+      ),
+      loginItemService: login,
+      tunnelReadinessProbe: RecordingCoreReadinessProbe(),
+      proxyPortReadinessProbe: RecordingProxyPortReadinessProbe(),
+      tunRuntimeInspector: RecordingTunRuntimeInspector(snapshots: []),
+      publicIPInfoClient: RecordingPublicIPInfoFetcher(infos: [Self.makePublicIPInfo(ip: "192.0.2.1", fetchedAt: Date())]),
+      defaults: defaults, currentNetworkProvider: provider, networkEnvironmentMonitor: monitor,
+      bundledCoreURLProvider: {
+        if missingCore { throw AppError.missingBundledCore }
+        return paths.appSupport.appendingPathComponent("fake-mihomo")
+      },
+      runtimeClient: { _ in client }
+    )
+    return LaunchFixture(
+      model: model, launcher: launcher, validator: validator, runner: runner, helper: helper,
+      service: service, requester: requester, manager: manager, monitor: monitor, disk: disk
+    )
+  }
+
+  func testProcessLaunchWaitsForManifestRestoresSelectionAndStartsOnlyOnceWithoutScenes() async throws {
+    for (login, silent) in [(false, false), (true, false), (true, true)] {
+      let f = try await makeLaunchFixture(silent: silent, blockManifest: true)
+      let disk = try XCTUnwrap(f.disk)
+      await disk.waitUntilLoadStarts()
+      let event = NSAppleEventDescriptor.appleEvent(
+        withEventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEOpenApplication),
+        targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID)
+      )
+      if login {
+        event.setParam(NSAppleEventDescriptor(enumCode: OSType(keyAELaunchedAsLogInItem)), forKeyword: OSType(keyAEPropData))
+      }
+      f.model.handleProcessLaunch(event: event, warmupAllowed: true)
+      f.model.handleProcessLaunch(event: event, warmupAllowed: true)
+      XCTAssertTrue(f.model.needsTerminationCleanup)
+      XCTAssertNil(f.model.lastError)
+      XCTAssertEqual(f.launcher.launchCount, 0)
+      f.model.settings.setAutoConnectOnLaunch(false)
+      await disk.releaseLoad()
+      await f.model.launchConnectionTask?.value
+      await f.launch(event: event)
+      XCTAssertEqual(f.model.runtimeOwner, .user, f.model.lastError ?? "")
+      XCTAssertTrue(f.model.systemProxyEnabled)
+      XCTAssertEqual(f.runner.commands.filter { $0.contains("-setwebproxy ") }.count, 1)
+      XCTAssertEqual(f.launcher.launchCount, 1)
+      XCTAssertEqual(f.model.previewSelections["Proxy"], "DIRECT")
+      let content = try XCTUnwrap(f.validator.validatedConfigContent)
+      let yaml = try XCTUnwrap(Yams.load(yaml: content) as? [String: Any])
+      let groups = try XCTUnwrap(yaml["proxy-groups"] as? [[String: Any]])
+      XCTAssertEqual(groups.first?["default-selected"] as? String, "DIRECT")
+      XCTAssertFalse(f.model.previewRuntimeActive)
+      f.model.stop()
+      await waitUntil { f.model.previewRuntimeActive }
+      await f.launch()
+      XCTAssertFalse(f.model.systemProxyEnabled)
+      XCTAssertEqual(f.model.runtimeOwner, .preview)
+      XCTAssertEqual(f.launcher.launchCount, 2)
+      await f.model.prepareForTermination()
+    }
+  }
+
+  func testProcessLaunchWaitsForEnabledHelperAndNeverRegistersIt() async throws {
+    let f = try await makeLaunchFixture(mode: .tun, silent: true)
+    await f.helper.holdNextStatus()
+    f.model.handleProcessLaunch(event: nil, warmupAllowed: true)
+    await waitUntil { f.model.tunHelperPreparationState == .checking }
+    f.model.handleProcessLaunch(event: nil, warmupAllowed: true)
+    f.model.warmTunHelperRegistrationOnLaunch()
+    let before = await f.helper.startCount()
+    XCTAssertEqual(before, 0)
+    await f.helper.releaseStatus()
+    await f.model.launchConnectionTask?.value
+    let starts = await f.helper.startCount()
+    XCTAssertEqual(starts, 1)
+    XCTAssertEqual(f.launcher.launchCount, 0)
+    XCTAssertEqual(f.model.runtimeOwner, .tunnel, f.model.lastError ?? "")
+    XCTAssertEqual(f.service.registerCount + f.service.openSettingsCount, 0)
+    XCTAssertTrue(f.runner.commands.contains { $0.contains("-setdnsservers ") })
+    XCTAssertFalse(f.runner.commands.contains { $0.contains("-setwebproxy ") })
+    await f.model.prepareForTermination()
+  }
+
+  func testProcessLaunchDoesNotInstallOrPromptForUnavailableHelper() async throws {
+    for status: SMAppService.Status in [.notRegistered, .requiresApproval, .notFound] {
+      let f = try await makeLaunchFixture(mode: .tun, silent: true, helperStatus: status)
+      await f.launch()
+      f.model.evaluateInitialTunHelperPromptOnLaunch()
+      XCTAssertNil(f.model.initialTunHelperPrompt)
+      XCTAssertNotNil(f.model.launchConnectionFailure)
+      XCTAssertEqual(f.model.proxyRoutingMode, .tun)
+      XCTAssertEqual(f.model.runtimeOwner, .stopped)
+      let starts = await f.helper.startCount()
+      XCTAssertEqual(starts + f.launcher.launchCount, 0)
+      XCTAssertEqual(f.service.registerCount + f.service.openSettingsCount, 0)
+      XCTAssertTrue(f.runner.commands.isEmpty)
+      await f.model.prepareForTermination()
+    }
+  }
+
+  func testProcessLaunchUsesOnlyAnApprovedConfiguredNEProxy() async throws {
+    for status: NetworkExtensionTunnelStatus in [.disconnected, .notConfigured, .invalid] {
+      let f = try await makeLaunchFixture(mode: .neProxy)
+      f.manager.currentStatus = status
+      await f.launch()
+      XCTAssertTrue(f.requester.activatedIdentifiers.isEmpty)
+      XCTAssertTrue(f.manager.legacyCleanupIdentifiers.isEmpty)
+      XCTAssertEqual(f.model.proxyRoutingMode, .neProxy)
+      XCTAssertFalse(f.model.systemProxyEnabled)
+      if status == .disconnected {
+        XCTAssertEqual(f.model.runtimeOwner, .networkExtension, f.model.lastError ?? "")
+        XCTAssertEqual(f.launcher.launchCount, 1)
+        XCTAssertEqual(f.manager.setupPermissions, [false])
+      } else {
+        XCTAssertNotNil(f.model.launchConnectionFailure)
+        XCTAssertEqual(f.launcher.launchCount, 0)
+        XCTAssertTrue(f.manager.startConfigurations.isEmpty)
+        XCTAssertTrue(f.runner.commands.isEmpty)
+      }
+      await f.model.prepareForTermination()
+    }
+    let f = try await makeLaunchFixture(mode: .neProxy)
+    f.requester.snapshots = [.init(isEnabled: false, isAwaitingUserApproval: true, isUninstalling: false)]
+    await f.launch()
+    XCTAssertTrue(f.requester.activatedIdentifiers.isEmpty)
+    XCTAssertTrue(f.manager.startConfigurations.isEmpty)
+    XCTAssertEqual(f.launcher.launchCount, 0)
+    XCTAssertNotNil(f.model.launchConnectionFailure)
+    await f.model.prepareForTermination()
+  }
+
+  func testProcessLaunchFailuresDoNotRetryOrEnableProxy() async throws {
+    let fixtures = try await [
+      makeLaunchFixture(hasProfile: false),
+      makeLaunchFixture(missingCore: true),
+      makeLaunchFixture(validation: .failure(AppError.configValidationFailed("invalid rule"))),
+      makeLaunchFixture(readiness: FailingCoreReadinessProbe(message: "controller unavailable")),
+    ]
+    for (index, f) in fixtures.enumerated() {
+      await f.launch()
+      let error = try XCTUnwrap(f.model.lastError)
+      f.model.acknowledgeErrorAlert()
+      f.model.dismissAppNotice()
+      await f.launch()
+      XCTAssertEqual(MenuBarRuntimePresentation(appModel: f.model).detail, error)
+      XCTAssertEqual(f.model.runtimeOwner, .stopped)
+      XCTAssertFalse(f.model.systemProxyEnabled)
+      XCTAssertEqual(f.launcher.launchCount, index == 3 ? 1 : 0)
+      XCTAssertEqual(f.validator.didValidate, index >= 2)
+      if index == 2 { XCTAssertNotNil(f.model.activeStartValidationFailure) }
+      XCTAssertFalse(f.runner.commands.contains { $0.contains("-setwebproxy ") })
+      await f.model.prepareForTermination()
+    }
+  }
+
+  func testProcessLaunchYieldsToUserAndColdStopCommands() async throws {
+    for action in ["stop", "url", "shortcut", "mode", "quit"] {
+      let f = try await makeLaunchFixture(blockManifest: true)
+      let disk = try XCTUnwrap(f.disk)
+      await disk.waitUntilLoadStarts()
+      f.model.handleProcessLaunch(event: nil, warmupAllowed: true)
+      let task = try XCTUnwrap(f.model.launchConnectionTask)
+      switch action {
+      case "stop": f.model.stop()
+      case "url": try f.model.handleIncomingURL(XCTUnwrap(URL(string: "clashmax://stop")))
+      case "shortcut": _ = try await ClashMaxIntentExecutor(controller: f.model).stop()
+      case "mode": f.model.requestProxyRoutingMode(.neProxy)
+      default: await f.model.prepareForTermination()
+      }
+      await disk.releaseLoad()
+      await task.value
+      await f.launch()
+      if action == "mode" { await waitUntil { f.model.proxyRoutingMode == .neProxy } }
+      XCTAssertEqual(f.launcher.launchCount, 0, action)
+      XCTAssertEqual(f.model.runtimeOwner, .stopped)
+      XCTAssertTrue(f.runner.commands.isEmpty)
+      XCTAssertNil(f.model.launchConnectionFailure)
+      await f.model.prepareForTermination()
+    }
+
+    let early = try await makeLaunchFixture()
+    _ = try await ClashMaxIntentExecutor(controller: early.model).stop()
+    await early.launch()
+    XCTAssertEqual(early.launcher.launchCount, 0)
+    XCTAssertTrue(early.runner.commands.isEmpty)
+    await early.model.prepareForTermination()
+  }
+
+  func testProcessLaunchDisabledKeepsPreviewAndTestHostDoesNotWarmUp() async throws {
+    let host = try await makeLaunchFixture()
+    host.model.handleProcessLaunch(event: nil)
+    await host.model.profileStore.waitForManifestLoad()
+    XCTAssertNil(host.model.launchConnectionTask)
+    XCTAssertEqual(host.launcher.launchCount, 0)
+    XCTAssertTrue(host.runner.commands.isEmpty)
+    let f = try await makeLaunchFixture(enabled: false)
+    f.model.settings.setAutoConnectOnLaunch(true)
+    await f.launch()
+    await waitUntil { f.model.previewRuntimeActive }
+    XCTAssertEqual(f.launcher.launchCount, 1)
+    XCTAssertEqual(f.model.runtimeOwner, .preview)
+    XCTAssertFalse(f.model.isRunning)
+    XCTAssertTrue(f.runner.commands.isEmpty)
+    await f.model.prepareForTermination()
+  }
+
+  func testProcessLaunchPolicyOwnsModeAndStartIncludingExplicitNoStart() async throws {
+    let provider = MutableCurrentNetworkProvider(ssid: "work")
+    let rule = NetworkPolicyRule(name: "Office", ssid: "Work", proxyRoutingMode: .neProxy, autoStartRuntime: true)
+    let f = try await makeLaunchFixture(provider: provider)
+    f.model.networkPolicySettings = NetworkPolicySettings(rules: [rule])
+    f.model.handleProcessLaunch(event: nil, warmupAllowed: true)
+    f.monitor.emit(NetworkEnvironmentEvent(reason: "path", ssid: "work", pathStatus: "satisfied", isExpensive: false, isConstrained: false))
+    await f.model.launchConnectionTask?.value
+    f.model.handleNetworkEnvironmentMayHaveChanged(reason: "activation")
+    try await Task.sleep(for: .milliseconds(850))
+    XCTAssertEqual(f.model.runtimeOwner, .networkExtension)
+    XCTAssertEqual(f.model.lastAppliedNetworkPolicyID, rule.id)
+    XCTAssertEqual(f.model.proxyRoutingMode, .neProxy)
+    XCTAssertEqual(f.launcher.launchCount, 1)
+    XCTAssertEqual(f.manager.startConfigurations.count, 1)
+    XCTAssertFalse(f.runner.commands.contains { $0.contains("-setwebproxy ") })
+    let snapshot = try XCTUnwrap(f.model.networkPolicy.networkPolicyRestoreSnapshot)
+    XCTAssertEqual(snapshot.proxyRoutingMode, .systemProxy)
+    XCTAssertFalse(snapshot.runtimeWasRunning)
+    XCTAssertTrue(snapshot.policyStartedRuntime)
+    provider.ssid = "home"
+    f.model.handleNetworkEnvironmentMayHaveChanged(reason: "ssid")
+    await waitUntil { f.model.networkPolicy.networkPolicyRestoreSnapshot == nil && f.model.previewRuntimeActive }
+    XCTAssertEqual(f.model.proxyRoutingMode, .systemProxy)
+    XCTAssertEqual(f.model.runtimeOwner, .preview)
+    XCTAssertEqual(f.manager.stopIdentifiers.count, 1)
+    XCTAssertFalse(f.model.systemProxyEnabled)
+    await f.model.prepareForTermination()
+    provider.ssid = "work"
+
+    let disabled = try await makeLaunchFixture(provider: provider)
+    let noStart = NetworkPolicyRule(name: "Office", ssid: "Work", proxyRoutingMode: .tun, autoStartRuntime: false)
+    disabled.model.networkPolicySettings = NetworkPolicySettings(rules: [noStart], unmatchedBehavior: .keepCurrent)
+    await disabled.launch()
+    XCTAssertEqual(disabled.model.lastAppliedNetworkPolicyID, noStart.id)
+    XCTAssertEqual(disabled.model.proxyRoutingMode, .tun)
+    XCTAssertNil(disabled.model.networkPolicy.networkPolicyRestoreSnapshot)
+    XCTAssertEqual(disabled.launcher.launchCount, 0)
+    let starts = await disabled.helper.startCount()
+    XCTAssertEqual(starts, 0)
+    XCTAssertTrue(disabled.runner.commands.isEmpty)
+    await disabled.model.prepareForTermination()
+  }
+
+  func testProcessLaunchFallsBackToGlobalWhenNoAutomaticMatchIsAvailable() async throws {
+    let rule = NetworkPolicyRule(name: "Office", ssid: "work", proxyRoutingMode: .tun)
+    let providers = [
+      StaticCurrentNetworkProvider(ssid: "home"),
+      StaticCurrentNetworkProvider(ssid: nil),
+      StaticCurrentNetworkProvider(unavailable: .locationAuthorizationDenied),
+      StaticCurrentNetworkProvider(ssid: "work"),
+    ]
+    for provider in providers {
+      let f = try await makeLaunchFixture(provider: provider)
+      f.model.networkPolicySettings = NetworkPolicySettings(rules: [rule], autoApplyEnabled: provider.network.ssid != "work")
+      await f.launch()
+      XCTAssertEqual(f.model.runtimeOwner, .user)
+      XCTAssertEqual(f.model.proxyRoutingMode, .systemProxy)
+      XCTAssertEqual(f.launcher.launchCount, 1)
+      XCTAssertNil(f.model.networkPolicy.networkPolicyRestoreSnapshot)
+      XCTAssertNil(f.model.lastAppliedNetworkPolicyID)
+      await f.model.prepareForTermination()
+    }
+  }
+
+  func testProcessLaunchPolicyFailureCannotApplySystemProxyOrRetryOnActivation() async throws {
+    let f = try await makeLaunchFixture(
+      readiness: FailingCoreReadinessProbe(message: "controller unavailable"),
+      provider: StaticCurrentNetworkProvider(ssid: "work")
+    )
+    let rule = NetworkPolicyRule(name: "Office", ssid: "work", autoStartRuntime: true)
+    f.model.networkPolicySettings = NetworkPolicySettings(rules: [rule])
+    await f.launch()
+    f.model.handleNetworkEnvironmentMayHaveChanged(reason: "path")
+    f.model.handleNetworkEnvironmentMayHaveChanged(reason: "activation")
+    try await Task.sleep(for: .milliseconds(850))
+    XCTAssertEqual(f.launcher.launchCount, 1)
+    XCTAssertFalse(f.model.systemProxyEnabled)
+    XCTAssertTrue(f.runner.commands.isEmpty)
+    XCTAssertNil(f.model.lastAppliedNetworkPolicyID)
+    XCTAssertNotNil(f.model.launchConnectionFailure)
+    await f.model.prepareForTermination()
+  }
+
+  func testProcessLaunchWaitsForStaleProxyAndDNSBeforeApplyingNewSettings() async throws {
+    let f = try await makeLaunchFixture { defaults, runner in
+      let proxy = SystemProxyController(commandRunner: runner, snapshotDefaults: defaults)
+      try await proxy.apply(host: "127.0.0.1", port: 7891)
+      try await proxy.applyDNS(servers: ["192.0.2.53"])
+      defaults.set(true, forKey: SystemProxyCoordinator.managedDefaultsKey)
+      runner.arm()
+      return proxy
+    }
+    f.model.handleProcessLaunch(event: nil, warmupAllowed: true)
+    await waitUntil { f.runner.gateReached }
+    XCTAssertEqual(f.launcher.launchCount, 0)
+    XCTAssertFalse(f.validator.didValidate)
+    f.runner.release()
+    await f.model.launchConnectionTask?.value
+    let commands = f.runner.commands
+    let dns = try XCTUnwrap(commands.lastIndex { $0.contains("-setdnsservers Wi-Fi Empty") })
+    let start = try XCTUnwrap(commands.lastIndex { $0.contains("-setwebproxy Wi-Fi 127.0.0.1 7890") })
+    XCTAssertLessThan(dns, start)
+    XCTAssertTrue(f.model.systemProxyEnabled)
+    XCTAssertEqual(f.launcher.launchCount, 1)
+    await f.model.prepareForTermination()
+  }
+
+  func testProcessLaunchRecoveryFailureStopsBeforeStarting() async throws {
+    for dns in [true, false] {
+      let runner = FailableCommandRunner(outputs: Self.defaultNetworkSetupOutputs())
+      let f = try await makeLaunchFixture { defaults, _ in
+        let proxy = SystemProxyController(commandRunner: runner, snapshotDefaults: defaults)
+        if dns {
+          try await proxy.applyDNS(servers: ["192.0.2.53"])
+        } else {
+          defaults.set(true, forKey: SystemProxyCoordinator.managedDefaultsKey)
+        }
+        runner.startFailing()
+        return proxy
+      }
+      await f.launch()
+      let error = try XCTUnwrap(f.model.launchConnectionFailure)
+      XCTAssertTrue(error.contains(dns ? "DNS" : "System Proxy"))
+      XCTAssertEqual(error, f.model.lastError)
+      XCTAssertFalse(f.validator.didValidate)
+      XCTAssertEqual(f.launcher.launchCount, 0)
+      f.model.stopNetworkEnvironmentMonitoring()
+    }
+  }
+
+  func testProcessLaunchDoesNotRepairAnUnreachableHelperOrResumeAfterStop() async throws {
+    let failed = try await makeLaunchFixture(mode: .tun)
+    await failed.helper.failStatus("Helper unavailable")
+    await failed.launch()
+    XCTAssertEqual(failed.model.launchConnectionFailure, "Helper unavailable")
+    XCTAssertEqual(failed.service.registerCount + failed.service.unregisterCount + failed.service.openSettingsCount, 0)
+    XCTAssertEqual(failed.model.runtimeOwner, .stopped)
+    let starts = await failed.helper.startCount()
+    XCTAssertEqual(starts, 0)
+    await failed.model.prepareForTermination()
+
+    let f = try await makeLaunchFixture(mode: .tun)
+    await f.helper.holdNextStatus()
+    f.model.handleProcessLaunch(event: nil, warmupAllowed: true)
+    let task = try XCTUnwrap(f.model.launchConnectionTask)
+    await waitUntil { f.model.tunHelperPreparationState == .checking }
+    f.model.stop()
+    await f.helper.releaseStatus()
+    await task.value
+    let stoppedStarts = await f.helper.startCount()
+    XCTAssertEqual(stoppedStarts, 0)
+    XCTAssertFalse(f.model.isRunning)
+    XCTAssertTrue(f.runner.commands.isEmpty)
+    await f.model.prepareForTermination()
+  }
+
+  func testProcessLaunchYieldsToManualStartAndRestartDuringManifestLoad() async throws {
+    for restart in [false, true] {
+      let f = try await makeLaunchFixture(blockManifest: true)
+      let disk = try XCTUnwrap(f.disk)
+      await disk.waitUntilLoadStarts()
+      f.model.handleProcessLaunch(event: nil, warmupAllowed: true)
+      let task = try XCTUnwrap(f.model.launchConnectionTask)
+      if restart { f.model.restart() } else { f.model.start() }
+      await disk.releaseLoad()
+      await task.value
+      await waitUntil { f.model.systemProxyEnabled && !f.model.startInFlight }
+      XCTAssertTrue(task.isCancelled)
+      XCTAssertEqual(f.model.runtimeOwner, .user)
+      XCTAssertEqual(f.launcher.launchCount, 1)
+      XCTAssertNil(f.model.lastError)
+      await f.model.prepareForTermination()
+    }
+  }
+
+  func testProcessLaunchRespectsAlreadyQueuedExplicitStart() async throws {
+    let f = try await makeLaunchFixture()
+    await f.model.waitForLaunchInitialization()
+    f.model.start()
+    XCTAssertFalse(f.model.startInFlight)
+    await f.launch()
+    await waitUntil { f.model.systemProxyEnabled && !f.model.startInFlight }
+    XCTAssertEqual(f.model.runtimeOwner, .user)
+    XCTAssertEqual(f.launcher.launchCount, 1)
+    XCTAssertEqual(f.runner.commands.filter { $0.contains("-setwebproxy ") }.count, 1)
+    await f.model.prepareForTermination()
   }
 
   func testLaunchAtLoginRequiresApprovalReportsToggleOffWithApprovalMessage() async throws {
@@ -4007,12 +4501,9 @@ final class DashboardRuntimeStateTests: XCTestCase {
     )
 
     model.applyNetworkPolicy(rule)
+    await waitUntil { model.lastAppliedNetworkPolicyID == rule.id || model.lastError != nil }
 
-    for _ in 0..<500 where !model.isRunning {
-      await Task.yield()
-      try? await Task.sleep(nanoseconds: 1_000_000)
-    }
-
+    XCTAssertFalse(model.startInFlight)
     XCTAssertTrue(model.isRunning, model.lastError ?? model.statusSummary)
     XCTAssertEqual(launcher.launchCount, 1)
     XCTAssertEqual(model.lastAppliedNetworkPolicyID, rule.id)
@@ -8426,7 +8917,7 @@ final class DashboardRuntimeStateTests: XCTestCase {
     let profile = try await store.importLocalConfig(from: configURL)
     try "mixed-port: 7890\nrules: []\n"
       .write(to: URL(fileURLWithPath: profile.originalConfigPath), atomically: true, encoding: .utf8)
-    let model = AppModel(paths: paths, profileStore: store)
+    let model = try AppModel(paths: paths, profileStore: store, defaults: Self.makeIsolatedDefaults())
 
     model.start()
 
@@ -10039,6 +10530,7 @@ final class DashboardRuntimeStateTests: XCTestCase {
       systemProxyController: SystemProxyController(commandRunner: RecordingCommandRunner(outputs: Self.defaultNetworkSetupOutputs())),
       helperClient: helper,
       tunnelReadinessProbe: RecordingCoreReadinessProbe(),
+      proxyPortReadinessProbe: RecordingProxyPortReadinessProbe(),
       tunRuntimeInspector: RecordingTunRuntimeInspector(snapshots: [.empty]),
       defaults: Self.makeIsolatedDefaults()
     )
@@ -14679,12 +15171,29 @@ private actor ControllableStartTunnelHelperTransport: HelperXPCTransport {
 }
 
 private actor ReadyTunnelHelperTransport: HelperXPCTransport {
+  private var holdStatus = false
+  private var statusFailure: String?
+  func failStatus(_ message: String) { statusFailure = message }
+  private var statusGate: CheckedContinuation<Void, Never>?
+
+  func holdNextStatus() { holdStatus = true }
+  func releaseStatus() {
+    holdStatus = false
+    statusGate?.resume()
+    statusGate = nil
+  }
+
   private var starts = 0
   private var stops = 0
   private var restarts = 0
   private var statuses = 0
 
   func status() async throws -> HelperClientResponse {
+    if let statusFailure { return .failure(statusFailure) }
+    if holdStatus {
+      holdStatus = false
+      await withCheckedContinuation { statusGate = $0 }
+    }
     statuses += 1
     return HelperClientResponse(payload: HelperXPCPayload.response(ok: true, running: starts > stops, pid: starts > stops ? 99 : 0))
   }

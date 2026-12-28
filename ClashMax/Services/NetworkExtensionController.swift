@@ -263,7 +263,7 @@ protocol SystemExtensionRequesting: AnyObject {
 protocol TransparentProxyManaging: AnyObject {
   func status(forProviderBundleIdentifier identifier: String) async throws -> NetworkExtensionTunnelStatus
   func removeLegacyPacketTunnelConfiguration(providerBundleIdentifier identifier: String) async throws
-  func startProxy(configuration: NetworkExtensionRuntimeConfiguration) async throws -> NetworkExtensionTunnelStatus
+  func startProxy(configuration: NetworkExtensionRuntimeConfiguration, allowSetup: Bool) async throws -> NetworkExtensionTunnelStatus
   func stopProxy(providerBundleIdentifier identifier: String) async throws -> NetworkExtensionTunnelStatus
   func lastDisconnectError(forProviderBundleIdentifier identifier: String) async -> String?
 }
@@ -317,6 +317,7 @@ struct NetworkExtensionDiagnosticsFileStore: Sendable {
 }
 
 enum NetworkExtensionControllerError: LocalizedError, Equatable {
+  case setupRequired
   case systemExtensionNotActivated(String)
   case applicationRegistrationFailed(String)
   case transparentProxyDisconnected(String)
@@ -325,6 +326,8 @@ enum NetworkExtensionControllerError: LocalizedError, Equatable {
 
   var errorDescription: String? {
     switch self {
+    case .setupRequired:
+      return String(localized: "Open ClashMax and start NE Proxy manually to finish setup and approve the configuration.")
     case let .systemExtensionNotActivated(message):
       return message
     case let .applicationRegistrationFailed(message):
@@ -439,9 +442,18 @@ final class NetworkExtensionController {
     refreshDiagnostics()
   }
 
-  func startTransparentProxy(configuration: NetworkExtensionRuntimeConfiguration) async throws {
+  func automaticStartBlocker() async -> String? {
+    await refreshStatus()
+    if let recentError { return recentError }
+    let guidance = NetworkExtensionControllerError.setupRequired.localizedDescription
+    guard systemExtensionState.isActivated else { return "\(systemExtensionState.message) \(guidance)" }
+    if vpnStatus.isActive { return String(localized: "ClashMax is already running.") }
+    return vpnStatus == .disconnected ? nil : guidance
+  }
+
+  func startTransparentProxy(configuration: NetworkExtensionRuntimeConfiguration, allowSetup: Bool = true) async throws {
     recentError = nil
-    if !systemExtensionState.isActivated {
+    if allowSetup, !systemExtensionState.isActivated {
       await activateSystemExtension()
     }
     guard systemExtensionState.isActivated else {
@@ -459,10 +471,12 @@ final class NetworkExtensionController {
 
     do {
       vpnStatus = .connecting
-      try await transparentProxyManager.removeLegacyPacketTunnelConfiguration(
-        providerBundleIdentifier: configuration.providerBundleIdentifier
-      )
-      let status = try await transparentProxyManager.startProxy(configuration: configuration)
+      if allowSetup {
+        try await transparentProxyManager.removeLegacyPacketTunnelConfiguration(
+          providerBundleIdentifier: configuration.providerBundleIdentifier
+        )
+      }
+      let status = try await transparentProxyManager.startProxy(configuration: configuration, allowSetup: allowSetup)
       vpnStatus = status
       if status == .connected {
         return
@@ -772,7 +786,7 @@ final class NETransparentProxyManagerAdapter: TransparentProxyManaging {
     guard let manager = try await manager(forProviderBundleIdentifier: identifier) else {
       return .notConfigured
     }
-    return NetworkExtensionTunnelStatus(manager.connection.status)
+    return manager.isEnabled ? NetworkExtensionTunnelStatus(manager.connection.status) : .invalid
   }
 
   func removeLegacyPacketTunnelConfiguration(providerBundleIdentifier identifier: String) async throws {
@@ -785,8 +799,8 @@ final class NETransparentProxyManagerAdapter: TransparentProxyManaging {
     }
   }
 
-  func startProxy(configuration: NetworkExtensionRuntimeConfiguration) async throws -> NetworkExtensionTunnelStatus {
-    let manager = try await configuredManager(configuration)
+  func startProxy(configuration: NetworkExtensionRuntimeConfiguration, allowSetup: Bool) async throws -> NetworkExtensionTunnelStatus {
+    let manager = try await configuredManager(configuration, allowSetup: allowSetup)
     try manager.connection.startVPNTunnel(options: [
       "socksHost": configuration.socksHost as NSString,
       "socksPort": String(configuration.socksPort) as NSString,
@@ -821,8 +835,10 @@ final class NETransparentProxyManagerAdapter: TransparentProxyManaging {
     }
   }
 
-  private func configuredManager(_ configuration: NetworkExtensionRuntimeConfiguration) async throws -> NETransparentProxyManager {
-    let manager = try await manager(forProviderBundleIdentifier: configuration.providerBundleIdentifier) ?? NETransparentProxyManager()
+  private func configuredManager(_ configuration: NetworkExtensionRuntimeConfiguration, allowSetup: Bool) async throws -> NETransparentProxyManager {
+    let existing = try await manager(forProviderBundleIdentifier: configuration.providerBundleIdentifier)
+    guard allowSetup || existing?.isEnabled == true else { throw NetworkExtensionControllerError.setupRequired }
+    let manager = existing ?? NETransparentProxyManager()
     let tunnelProtocol = NETunnelProviderProtocol()
     tunnelProtocol.providerBundleIdentifier = configuration.providerBundleIdentifier
     tunnelProtocol.serverAddress = configuration.serverAddress

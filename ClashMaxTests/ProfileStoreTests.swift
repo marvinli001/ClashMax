@@ -3043,7 +3043,7 @@ private actor ControllableProfileDiskIO: ProfileDiskStoring {
   }
 }
 
-private actor BlockingProfileManifestLoadDiskIO: ProfileDiskStoring {
+actor BlockingProfileManifestLoadDiskIO: ProfileDiskStoring {
   private let manifest: ProfileManifest
   private var loadStartedWaiters: [CheckedContinuation<Void, Never>] = []
   private var loadContinuation: CheckedContinuation<Void, Never>?

@@ -18,6 +18,9 @@ final class NetworkPolicyCoordinator {
   @ObservationIgnored private(set) var networkPolicyRestoreSnapshot: NetworkPolicyRestoreSnapshot?
   @ObservationIgnored private var networkEnvironmentTask: Task<Void, Never>?
   @ObservationIgnored private var networkEnvironmentDebounceTask: Task<Void, Never>?
+  @ObservationIgnored private var launchDecisionPending = false
+  @ObservationIgnored private var deferredEnvironmentChange: String?
+  @ObservationIgnored private var launchRule: NetworkPolicyRule?
   private let settings: PersistedSettingsStore
   private let currentNetworkProvider: any CurrentNetworkProviding
   private let networkEnvironmentMonitor: (any NetworkEnvironmentMonitoring)?
@@ -127,12 +130,49 @@ final class NetworkPolicyCoordinator {
     applyMatchingNetworkPolicyForCurrentNetwork(trigger: "manual")
   }
 
+  func beginLaunchDecision() {
+    networkEnvironmentDebounceTask?.cancel()
+    launchDecisionPending = true
+  }
+
+  // The monitor's first path update and activation can arrive on either side of startup.
+  // Consume this rule even on failure or Stop, until the network or the rule changes.
+  func matchingLaunchRule() -> NetworkPolicyRule? {
+    guard networkPolicySettings.autoApplyEnabled, !networkPolicySettings.rules.isEmpty else { return nil }
+    currentNetwork = currentNetworkProvider.currentNetwork()
+    guard let ssid = currentNetwork.ssid,
+          let rule = networkPolicySettings.matchingRule(ssid: ssid),
+          rule.validationError == nil else { return nil }
+    launchRule = rule
+    return rule
+  }
+
+  func finishLaunchDecision() {
+    guard launchDecisionPending else { return }
+    launchDecisionPending = false
+    if let reason = deferredEnvironmentChange {
+      deferredEnvironmentChange = nil
+      handleNetworkEnvironmentMayHaveChanged(reason: reason)
+    }
+  }
+
+  func applyLaunchRule(
+    _ rule: NetworkPolicyRule,
+    apply: @escaping (NetworkPolicyRule) async -> String?
+  ) async -> NetworkPolicyApplyOutcome {
+    await applyNetworkPolicyRule(rule, trigger: "launch", matchedSSID: currentNetwork.ssid, launchApply: apply)
+  }
+
   func handleNetworkEnvironmentMayHaveChanged(reason: String) {
     guard networkPolicySettings.autoApplyEnabled else {
       networkPolicyStatusMessage = String(localized: "Automatic network policy application is off.")
       return
     }
     guard !networkPolicySettings.rules.isEmpty else { return }
+    guard !launchDecisionPending else {
+      deferredEnvironmentChange = reason
+      return
+    }
     scheduleNetworkEnvironmentPolicyApply(reason: reason)
   }
 
@@ -140,7 +180,7 @@ final class NetworkPolicyCoordinator {
     guard networkEnvironmentTask == nil, let networkEnvironmentMonitor else { return }
     // Saved policies are keyed by SSID, so auto-apply is dead without Location access. Prompt only
     // when there is actually a policy to match, so users who never configured one are never asked.
-    if networkPolicySettings.autoApplyEnabled, !networkPolicySettings.rules.isEmpty {
+    if !launchDecisionPending, networkPolicySettings.autoApplyEnabled, !networkPolicySettings.rules.isEmpty {
       wiFiLocationAuthorization?.requestAuthorizationIfPossible()
     }
     networkEnvironmentMonitor.start()
@@ -166,6 +206,7 @@ final class NetworkPolicyCoordinator {
   func stopNetworkEnvironmentMonitoring() {
     networkEnvironmentDebounceTask?.cancel()
     networkEnvironmentDebounceTask = nil
+    deferredEnvironmentChange = nil
     networkEnvironmentTask?.cancel()
     networkEnvironmentTask = nil
     networkEnvironmentMonitor?.stop()
@@ -192,6 +233,12 @@ final class NetworkPolicyCoordinator {
   private func applyMatchingNetworkPolicyForCurrentNetwork(trigger: String) -> NetworkPolicyApplyDispatch {
     let snapshot = currentNetworkProvider.currentNetwork()
     currentNetwork = snapshot
+    if trigger != "manual", let launchRule {
+      if snapshot.ssid.flatMap(networkPolicySettings.matchingRule(ssid:)) == launchRule {
+        return .finished(.nothingToApply(networkPolicyStatusMessage ?? ""))
+      }
+      if !snapshot.isBlockedByLocationAuthorization { self.launchRule = nil }
+    }
     guard let ssid = snapshot.ssid else {
       let message = NetworkPolicyStatusPresenter.unavailableMessage(snapshot.unavailableReason)
       networkPolicyStatusMessage = message
@@ -269,7 +316,8 @@ final class NetworkPolicyCoordinator {
   private func applyNetworkPolicyRule(
     _ rule: NetworkPolicyRule,
     trigger: String,
-    matchedSSID: String?
+    matchedSSID: String?,
+    launchApply: ((NetworkPolicyRule) async -> String?)? = nil
   ) async -> NetworkPolicyApplyOutcome {
     if let validationError = rule.validationError {
       networkPolicyStatusMessage = validationError
@@ -290,11 +338,24 @@ final class NetworkPolicyCoordinator {
       )
     }
 
-    hooks.setProxyRoutingMode(rule.proxyRoutingMode, automatic)
-    if rule.autoStartRuntime, !hooks.isRunning(), !hooks.startInFlight() {
-      await hooks.startRuntimeAndWait()
+    if let launchApply {
+      if let failure = await launchApply(rule) {
+        networkPolicyStatusMessage = failure
+        return .failed(failure)
+      }
+    } else {
+      hooks.setProxyRoutingMode(rule.proxyRoutingMode, automatic)
+      if rule.autoStartRuntime, !hooks.isRunning(), !hooks.startInFlight() {
+        await hooks.startRuntimeAndWait()
+      }
     }
-    if rule.proxyRoutingMode == .systemProxy, rule.enableSystemProxy {
+    guard !Task.isCancelled else { return .cancelled }
+    if rule.proxyRoutingMode == .systemProxy, rule.enableSystemProxy, !hooks.systemProxyEnabled() {
+      if rule.autoStartRuntime, !hooks.isRunning() {
+        let message = String(localized: "ClashMax did not start.")
+        networkPolicyStatusMessage = message
+        return .failed(message)
+      }
       do {
         try await hooks.applySystemProxyEnabledState(true)
       } catch {
@@ -354,11 +415,8 @@ final class NetworkPolicyCoordinator {
     _ snapshot: NetworkPolicyRestoreSnapshot,
     reason: String
   ) async -> NetworkPolicyApplyOutcome {
-    hooks.setProxyRoutingMode(snapshot.proxyRoutingMode, true)
     do {
-      if hooks.systemProxyEnabled() != snapshot.systemProxyEnabled {
-        try await hooks.applySystemProxyEnabledState(snapshot.systemProxyEnabled)
-      }
+      // Changing modes on a running core schedules a restart. Stop a policy-owned core first.
       if snapshot.policyStartedRuntime, !snapshot.runtimeWasRunning, hooks.canStopRuntime() {
         let result = await hooks.stopRuntime()
         guard result.succeeded else {
@@ -366,6 +424,11 @@ final class NetworkPolicyCoordinator {
           hooks.setLastError(result.userFacingMessage)
           return .failed(result.userFacingMessage ?? String(localized: "ClashMax could not stop the runtime."))
         }
+      }
+      guard !Task.isCancelled else { return .cancelled }
+      hooks.setProxyRoutingMode(snapshot.proxyRoutingMode, true)
+      if hooks.systemProxyEnabled() != snapshot.systemProxyEnabled {
+        try await hooks.applySystemProxyEnabledState(snapshot.systemProxyEnabled)
       }
       networkPolicyRestoreSnapshot = nil
       lastAppliedNetworkPolicyID = nil

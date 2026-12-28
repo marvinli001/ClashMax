@@ -480,10 +480,10 @@ final class TunnelHelperClient {
     }
   }
 
-  func currentPreparationState() async -> TunHelperPreparationState {
+  func currentPreparationState(requireStopped: Bool = false) async -> TunHelperPreparationState {
     switch service.status {
     case .enabled:
-      return await bootstrappedPreparationState()
+      return await bootstrappedPreparationState(requireStopped: requireStopped)
     case .requiresApproval:
       let message = Self.statusMessage(for: service.status)
       statusMessage = message
@@ -703,7 +703,7 @@ final class TunnelHelperClient {
     )
   }
 
-  private func bootstrappedPreparationState() async -> TunHelperPreparationState {
+  private func bootstrappedPreparationState(requireStopped: Bool = false) async -> TunHelperPreparationState {
     do {
       let response = try await statusWithTimeout()
       if let migrationMessage = Self.helperProtocolMigrationMessage(for: response) {
@@ -714,6 +714,9 @@ final class TunnelHelperClient {
         let message = response.message.isEmpty ? Self.notBootstrappedMessage : response.message
         statusMessage = message
         return .notBootstrapped(message)
+      }
+      if requireStopped, response.running {
+        return .failed(String(localized: "ClashMax is already running."))
       }
       markHelperBootstrapped()
       return .ready

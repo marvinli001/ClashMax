@@ -32,6 +32,7 @@ struct ClashMaxApp: App {
     SidebarWidthReset.applyOnce()
     let appModel = AppModel.bootstrap()
     _appModel = State(initialValue: appModel)
+    appDelegate.appModel = appModel
     // Shortcuts actions run in this process and resolve the model through `@Dependency`. Registered
     // here, before any scene exists, because a Shortcut can launch ClashMax just to run an action.
     AppDependencyManager.shared.add(dependency: appModel)
@@ -44,9 +45,7 @@ struct ClashMaxApp: App {
     // something is already on screen, so a launch that presents nothing would
     // leave the delegate with no way to open the main window at all — which is
     // exactly how ClashMax used to end up running in the menu bar with no
-    // window after a launch SwiftUI decided not to present. Only the opener is
-    // wired here; `appModel` keeps being attached from `onAppear` so that the
-    // launch path gains no extra work.
+    // window after a launch SwiftUI decided not to present.
     let _ = appDelegate.setMainWindowOpener { openWindow(id: "main") }
 
     WindowGroup("ClashMax", id: "main") {
@@ -63,17 +62,6 @@ struct ClashMaxApp: App {
         .environment(appUpdateController)
         .appThemeAppearance(appModel.settings.appTheme)
         .frame(minWidth: 980, minHeight: 660)
-        .onAppear {
-          appDelegate.appModel = appModel
-          if AppLaunchWarmupPolicy.shouldRunForCurrentProcess {
-            appModel.startNetworkEnvironmentMonitoring()
-            appModel.warmTunHelperRegistrationOnLaunch()
-            appModel.warmPreviewRuntimeOnLaunch()
-            if LaunchAtLoginRepairLaunchGate.shouldRun {
-              appModel.repairLaunchAtLoginRegistrationOnLaunch()
-            }
-          }
-        }
         .onOpenURL { url in
           AppDelegate.showMainWindow()
           appModel.handleIncomingURL(url)
@@ -187,17 +175,6 @@ struct ClashMaxApp: App {
         .environment(appModel.publicIP)
         .environment(appUpdateController)
         .appThemeAppearance(appModel.settings.appTheme)
-        .onAppear {
-          appDelegate.appModel = appModel
-          if AppLaunchWarmupPolicy.shouldRunForCurrentProcess {
-            appModel.startNetworkEnvironmentMonitoring()
-            appModel.warmTunHelperRegistrationOnLaunch()
-            appModel.warmPreviewRuntimeOnLaunch()
-            if LaunchAtLoginRepairLaunchGate.shouldRun {
-              appModel.repairLaunchAtLoginRegistrationOnLaunch()
-            }
-          }
-        }
     } label: {
       MenuBarStatusLabel(appModel: appModel)
     }
@@ -220,17 +197,6 @@ struct ClashMaxApp: App {
         .environment(appModel.publicIP)
         .environment(appUpdateController)
         .appThemeAppearance(appModel.settings.appTheme)
-        .onAppear {
-          appDelegate.appModel = appModel
-          if AppLaunchWarmupPolicy.shouldRunForCurrentProcess {
-            appModel.startNetworkEnvironmentMonitoring()
-            appModel.warmTunHelperRegistrationOnLaunch()
-            appModel.warmPreviewRuntimeOnLaunch()
-            if LaunchAtLoginRepairLaunchGate.shouldRun {
-              appModel.repairLaunchAtLoginRegistrationOnLaunch()
-            }
-          }
-        }
     }
   }
 }
@@ -522,6 +488,12 @@ enum AppLaunchSource {
     isLoginItemLaunch(NSAppleEventManager.shared().currentAppleEvent)
   }
 
+  static func isCommandLaunch(_ event: NSAppleEventDescriptor?) -> Bool {
+    guard let event else { return false }
+    return event.eventID == OSType(kAEGetURL)
+      || event.paramDescriptor(forKeyword: OSType(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsServiceItem)
+  }
+
   static func isLoginItemLaunch(_ event: NSAppleEventDescriptor?) -> Bool {
     guard
       let event,
@@ -607,6 +579,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     )
     // The launch Apple event is only readable while it is being dispatched, i.e.
     // right here — not during scene construction, which already ran.
+    appModel?.handleProcessLaunch(event: NSAppleEventManager.shared().currentAppleEvent)
     let presentsMainWindow = MainWindowLaunchPolicy.shouldPresentMainWindowOnLaunch(
       silentStartEnabled: UserDefaults.standard.bool(forKey: AppModel.silentStartDefaultsKey),
       isLoginItemLaunch: AppLaunchSource.isLoginItemLaunch
@@ -658,7 +631,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    guard let appModel, appModel.needsTerminationCleanup, !terminationCleanupInFlight else {
+    guard let appModel, !appModel.isVisualFixture, appModel.needsTerminationCleanup, !terminationCleanupInFlight else {
       return .terminateNow
     }
 

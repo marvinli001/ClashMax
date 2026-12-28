@@ -22,9 +22,12 @@ extension ClashMaxIntentError: CustomLocalizedStringResourceConvertible {
 private enum ClashMaxIntentRunner {
   static func dialog(
     _ appModel: AppModel,
+    waitForInitialization: Bool = true,
     _ operation: (ClashMaxIntentExecutor) async throws -> String
   ) async throws -> IntentDialog {
     do {
+      appModel.cancelLaunchConnection()
+      if waitForInitialization { await appModel.waitForLaunchInitialization() }
       let message = try await operation(ClashMaxIntentExecutor(controller: appModel))
       return IntentDialog(verbatimResource(message))
     } catch let error as ClashMaxIntentError {
@@ -208,7 +211,7 @@ struct StopClashMaxIntent: AppIntent {
 
   @MainActor
   func perform() async throws -> some IntentResult & ProvidesDialog {
-    try await .result(dialog: ClashMaxIntentRunner.dialog(appModel) { try await $0.stop() })
+    try await .result(dialog: ClashMaxIntentRunner.dialog(appModel, waitForInitialization: false) { try await $0.stop() })
   }
 }
 
