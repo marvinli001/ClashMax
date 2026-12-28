@@ -96,7 +96,7 @@ export const zh: SiteContent = {
       { label: '路径', detail: '当前节点与接管方式：系统代理或 TUN' },
     ],
     app: {
-      status: '运行中 v1.19.33',
+      status: '运行中 v1.19.36',
       stop: '停止',
       pills: [
         { label: '配置', value: 'Home' },

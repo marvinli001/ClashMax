@@ -2,7 +2,8 @@
 
 > Free, open-source (GPL-3.0) Mihomo / Clash Meta client for macOS 15 and later, built in SwiftUI. Profiles, subscriptions, proxy groups, rules, connections, logs, system proxy, and TUN mode.
 
-- Latest release: v1.1.4 (build 34), bundled Mihomo v1.19.33
+- Latest release: v1.1.7 (build 37)
+- Upstream Mihomo: v1.19.36
 - Platform: macOS 15 or later, Apple Silicon and Intel
 - License: GPL-3.0, free, no account, no telemetry
 

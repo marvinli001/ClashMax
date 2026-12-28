@@ -97,7 +97,7 @@ export const en: SiteContent = {
       { label: 'Path', detail: 'Current node and active path: system proxy or TUN' },
     ],
     app: {
-      status: 'Running v1.19.33',
+      status: 'Running v1.19.36',
       stop: 'Stop',
       pills: [
         { label: 'Profile', value: 'Home' },

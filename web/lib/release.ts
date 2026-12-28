@@ -9,15 +9,15 @@ import { LINKS } from './site'
  * they are the values a visitor sees when the API is rate-limited or blocked.
  */
 export const FALLBACK_RELEASE = {
-  appVersion: 'v1.1.4',
-  appBuild: '34',
-  appPublishedAt: '2026-10-24T11:41:20Z',
+  appVersion: 'v1.1.7',
+  appBuild: '37',
+  appPublishedAt: '2026-11-23T07:18:42Z',
   appDownloadURL: LINKS.releases,
   appZipURL: LINKS.releases,
   appReleaseURL: LINKS.releases,
   primaryAsset: 'DMG',
-  mihomoVersion: 'v1.19.33',
-  mihomoPublishedAt: '2026-10-21T16:56:13Z',
+  mihomoVersion: 'v1.19.36',
+  mihomoPublishedAt: '2026-12-24T13:46:01Z',
   mihomoURL: LINKS.mihomoReleases,
 } as const
 
