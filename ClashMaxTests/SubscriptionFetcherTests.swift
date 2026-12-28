@@ -1826,16 +1826,12 @@ private final class LocalSubscriptionProxyConnectionHandler: @unchecked Sendable
       let accepted = httpProxyAuthorizationIsValid(header)
       recordAuthentication(accepted)
       guard accepted else {
-        sendFinal(
-          Data((
-            "HTTP/1.1 407 Proxy Authentication Required\r\n"
-              + "Proxy-Authenticate: Basic realm=\"ClashMax Tests\"\r\n"
-              + "Content-Length: 0\r\n"
-              + "Proxy-Connection: close\r\n"
-              + "Connection: close\r\n"
-              + "\r\n"
-          ).utf8)
-        )
+        let response = "HTTP/1.1 407 Proxy Authentication Required\r\n"
+          + "Proxy-Authenticate: Basic realm=\"ClashMax Tests\"\r\n"
+          + "Content-Length: 0\r\n"
+          + "Proxy-Connection: close\r\n"
+          + "Connection: close\r\n\r\n"
+        sendFinal(Data(response.utf8))
         return
       }
 
