@@ -4401,6 +4401,7 @@ enum TunHelperPreparationState: Equatable, Sendable {
 
 struct LaunchSettings: Equatable {
   var launchAtLogin: Bool
+  var autoConnectOnLaunch = false
   var silentStart: Bool
   var statusMessage: String
 

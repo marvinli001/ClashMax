@@ -64,6 +64,13 @@ struct MenuBarView: View {
 
         if !runtime.showsTraffic {
           MenuBarStatusMessage(runtime: runtime)
+          if appModel.launchConnectionFailure != nil {
+            Button(String(localized: "Open ClashMax for details and recovery steps.")) {
+              AppDelegate.showMainWindow()
+            }
+            .buttonStyle(.link)
+            .font(.caption)
+          }
         }
       }
 
@@ -253,13 +260,14 @@ struct MenuBarRuntimePresentation {
   init(appModel: AppModel) {
     self.init(
       previewRuntimeActive: appModel.previewRuntimeActive,
-      dashboardRuntimeState: appModel.dashboardRuntimeState,
+      dashboardRuntimeState: appModel.launchConnectionTask == nil ? appModel.dashboardRuntimeState : .starting,
       runtimeOwner: appModel.runtimeOwner,
       tunnelCoreRunning: appModel.tunnelCoreRunning,
       isRunning: appModel.isRunning,
       hasActiveProfile: appModel.profileStore.activeProfile != nil,
       missingBundledCore: appModel.readinessIssue == AppError.missingBundledCore.description,
-      readinessIssue: appModel.readinessIssue
+      readinessIssue: appModel.readinessIssue,
+      launchFailure: appModel.launchConnectionFailure
     )
   }
 
@@ -271,8 +279,17 @@ struct MenuBarRuntimePresentation {
     isRunning: Bool = false,
     hasActiveProfile: Bool = true,
     missingBundledCore: Bool = false,
-    readinessIssue: String? = nil
+    readinessIssue: String? = nil,
+    launchFailure: String? = nil
   ) {
+    if let launchFailure {
+      title = String(localized: "Auto-Connect Failed")
+      detail = launchFailure
+      symbolName = "exclamationmark.triangle.fill"
+      tint = .red
+      showsTraffic = false
+      return
+    }
     if previewRuntimeActive {
       title = String(localized: "Preview")
       detail = String(localized: "Preview runtime is active.")
@@ -670,6 +687,7 @@ struct MenuBarStatusMessage: View {
 
       if let detail = runtime.detail, !detail.isEmpty {
         Text(detail)
+          .help(detail)
           .font(.caption)
           .foregroundStyle(.secondary)
           .lineLimit(2)

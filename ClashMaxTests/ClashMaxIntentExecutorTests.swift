@@ -130,6 +130,7 @@ final class ClashMaxIntentExecutorTests: XCTestCase {
     let message = try await executor(fake).stop()
 
     XCTAssertEqual(fake.calls, [])
+    XCTAssertTrue(fake.cancelledLaunch)
     XCTAssertEqual(message, String(localized: "ClashMax is already stopped."))
   }
 
@@ -764,6 +765,12 @@ private final class FakeIntentController: ClashMaxIntentControlling {
   func start() {
     calls.append("start")
     play(afterStart, lastError: lastErrorAfterStart)
+  }
+
+  private(set) var cancelledLaunch = false
+
+  func cancelLaunchConnection() {
+    cancelledLaunch = true
   }
 
   func stop() {

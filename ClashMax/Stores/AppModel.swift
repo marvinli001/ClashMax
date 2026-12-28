@@ -1088,6 +1088,14 @@ final class AppModel {
   // previously go stale because these were never `@Published`. Everything else
   // private in this section is machinery and carries `@ObservationIgnored`.
   private var apiClient: (any MihomoAPIControlling)?
+  private let autoConnectOnLaunch: Bool
+  @ObservationIgnored private var didHandleProcessLaunch = false
+  @ObservationIgnored private var launchSuperseded = false
+  @ObservationIgnored private var profileInitializationTask: Task<Void, Never>?
+  @ObservationIgnored private var launchRecoveryTask: Task<Void, Never>?
+  @ObservationIgnored private var launchRecoveryError: String?
+  private(set) var launchConnectionTask: Task<Void, Never>?
+  private(set) var launchConnectionFailure: String?
   @ObservationIgnored private var startTask: Task<Void, Error>?
   @ObservationIgnored private var startTaskID: UUID?
   private var lifecycleStopInFlight = false
@@ -1202,7 +1210,7 @@ final class AppModel {
   static func bootstrap() -> AppModel {
     do {
       let paths = try RuntimePaths.live()
-      return AppModel(paths: paths, wiFiLocationAuthorization: WiFiLocationAuthorization())
+      return AppModel(paths: paths, isVisualFixture: !AppLaunchWarmupPolicy.shouldRunForCurrentProcess, wiFiLocationAuthorization: WiFiLocationAuthorization())
     } catch {
       let fallback = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ClashMax", isDirectory: true)
       let paths = RuntimePaths(
@@ -1213,7 +1221,7 @@ final class AppModel {
         logs: fallback.appendingPathComponent("Logs", isDirectory: true)
       )
       try? paths.prepareDirectories()
-      let model = AppModel(paths: paths, wiFiLocationAuthorization: WiFiLocationAuthorization())
+      let model = AppModel(paths: paths, isVisualFixture: !AppLaunchWarmupPolicy.shouldRunForCurrentProcess, wiFiLocationAuthorization: WiFiLocationAuthorization())
       model.lastError = UserFacingError.message(for: error)
       return model
     }
@@ -1289,7 +1297,9 @@ final class AppModel {
       controller: systemProxyController ?? SystemProxyController(snapshotDefaults: defaults),
       defaults: defaults
     )
-    settings = PersistedSettingsStore(loginItemService: loginItemService, defaults: defaults)
+    let settings = PersistedSettingsStore(loginItemService: loginItemService, defaults: defaults)
+    self.settings = settings
+    autoConnectOnLaunch = settings.launchSettings.autoConnectOnLaunch
     networkPolicy = NetworkPolicyCoordinator(
       settings: settings,
       currentNetworkProvider: currentNetworkProvider,
@@ -1404,8 +1414,8 @@ final class AppModel {
     handleCoreStatusChange(coreController.status)
     networkPolicy.configureRuntimeHooks(
       isRunning: { [weak self] in self?.isRunning ?? false },
-      startInFlight: { [weak self] in self?.startInFlight ?? false },
-      canStopRuntime: { [weak self] in self?.canStopRuntime ?? false },
+      startInFlight: { [weak self] in self?.startTask != nil || self?.startInFlight == true },
+      canStopRuntime: { [weak self] in self?.hasRuntimeToStop ?? false },
       proxyRoutingMode: { [weak self] in self?.proxyRoutingMode ?? .systemProxy },
       systemProxyEnabled: { [weak self] in self?.systemProxyEnabled ?? false },
       setProxyRoutingMode: { [weak self] mode, preserveRestoreSnapshot in
@@ -1431,19 +1441,33 @@ final class AppModel {
       recordNetworkEnvironmentChange: { [weak self] in self?.runtimeDiagnostics.recordNetworkEnvironmentChange() }
     )
     networkPolicy.observeWiFiLocationAuthorization()
-    recoverDanglingSystemProxyIfNeeded()
-    recoverDanglingManagedDNSIfNeeded()
+    let recoverProxy = systemProxy.needsTerminationCleanup
+    let recoverDNS = self.systemProxyController.hasManagedSystemDNSState
+    if recoverProxy || recoverDNS, systemProxyController != nil || AppLaunchWarmupPolicy.shouldRunForCurrentProcess {
+      launchRecoveryTask = Task { @MainActor [weak self] in
+        guard let self else { return }
+        var errors: [String] = []
+        if recoverProxy, let message = await recoverDanglingSystemProxyIfNeeded() { errors.append(message) }
+        if recoverDNS, let message = await recoverDanglingManagedDNSIfNeeded() { errors.append(message) }
+        if !errors.isEmpty {
+          launchRecoveryError = errors.joined(separator: "\n")
+          lastError = launchRecoveryError
+        }
+        launchRecoveryTask = nil
+      }
+    }
     outboundProxyEndpointsCoordinator.startLoad()
     let needsManifestRefresh = self.profileStore.activeProfileID == nil
     refreshProfilePreview()
     loadPreviewSelectionsForActiveProfile()
     if needsManifestRefresh {
-      Task { @MainActor [weak self] in
+      profileInitializationTask = Task { @MainActor [weak self] in
         guard let self else { return }
+        // onActiveProfileChange loads this profile's saved selections synchronously.
         await self.profileStore.waitForManifestLoad()
         await refreshProfilePreviewAndWait()
-        loadPreviewSelectionsForActiveProfile()
         profileCoordinator.rescheduleSubscriptionAutoUpdates()
+        profileInitializationTask = nil
       }
     } else {
       profileCoordinator.rescheduleSubscriptionAutoUpdates()
@@ -1721,6 +1745,10 @@ final class AppModel {
   }
 
   var canStopRuntime: Bool {
+    launchConnectionTask != nil || hasRuntimeToStop
+  }
+
+  private var hasRuntimeToStop: Bool {
     isRunning
       || dashboardRuntimeState.isStarting
       || lifecycleStopInFlight
@@ -2611,6 +2639,7 @@ final class AppModel {
     guard url.scheme?.localizedCaseInsensitiveCompare("clashmax") == .orderedSame else {
       return false
     }
+    cancelLaunchConnection()
     let action = commandURLAction(from: url)
     switch action {
     case "start":
@@ -3718,23 +3747,28 @@ final class AppModel {
   private func discardProfileRestartIntent() {
     profileActivationInterrupted = true
     deferredProfileLifecycleCommand?.cancel()
+    deferredProfileLifecycleCommand = nil
     if profileCleanupRetryMode != nil || profileCoordinator.activatingProfileID != nil {
       profileCleanupRetryMode = .stopped
     }
   }
 
   private func deferDuringProfileActivation(_ command: @escaping @MainActor () -> Void) -> Bool {
-    guard profileCoordinator.activatingProfileID != nil else { return false }
+    guard profileCoordinator.activatingProfileID != nil || launchRecoveryTask != nil
+      || (profileInitializationTask != nil && profileStore.activeProfile == nil) else { return false }
     deferredProfileLifecycleCommand?.cancel()
     deferredProfileLifecycleCommand = Task { @MainActor in
+      await waitForLaunchInitialization()
       await profileCoordinator.waitForProfileChanges()
       guard !Task.isCancelled else { return }
+      deferredProfileLifecycleCommand = nil
       command()
     }
     return true
   }
 
   func start() {
+    cancelLaunchConnection()
     guard !isVisualFixture, !deferDuringProfileActivation({ self.start() }) else { return }
     start(userInitiated: true)
   }
@@ -3744,7 +3778,7 @@ final class AppModel {
     start(userInitiated: false)
   }
 
-  private func start(userInitiated: Bool) {
+  private func start(userInitiated: Bool, onLaunch: Bool = false) {
     if userInitiated {
       clearNetworkPolicyRestoreSnapshotForUserChange()
     }
@@ -3763,8 +3797,10 @@ final class AppModel {
       return
     }
     guard startTask == nil, !startInFlight else { return }
+    if didHandleProcessLaunch, autoConnectOnLaunch { previewRuntimeRequested = true }
+    launchConnectionFailure = nil
     if profileStore.activeProfile == nil {
-      lastError = "No active profile selected."
+      lastError = String(localized: "No active profile selected.")
       return
     }
     if (try? bundledCoreURL()) == nil {
@@ -3779,10 +3815,10 @@ final class AppModel {
       }
       return
     }
-    _ = launchStartTask()
+    _ = launchStartTask(onLaunch: onLaunch)
   }
 
-  private func launchStartTask() -> Task<Void, Error> {
+  private func launchStartTask(onLaunch: Bool = false) -> Task<Void, Error> {
     let pendingPreview = previewTask
     cancelPendingPreviewRuntimeStart()
     let taskID = UUID()
@@ -3792,13 +3828,13 @@ final class AppModel {
       guard let self,
             startTaskID == taskID,
             !Task.isCancelled else { throw CancellationError() }
-      try await performStart(taskID: taskID)
+      try await performStart(taskID: taskID, onLaunch: onLaunch)
     }
     startTask = task
     return task
   }
 
-  private func performStart(taskID: UUID) async throws {
+  private func performStart(taskID: UUID, onLaunch: Bool) async throws {
     guard startTaskID == taskID else { throw CancellationError() }
     let profileID = profileStore.activeProfileID
     startValidationFailure = nil
@@ -3820,7 +3856,7 @@ final class AppModel {
     do {
       try await withTimeout(seconds: Self.startWallClockSeconds) { @Sendable [weak self] in
         guard let self else { return }
-        try await runStartSequence(startRequestID: taskID)
+        try await runStartSequence(startRequestID: taskID, onLaunch: onLaunch)
       }
       completedSuccessfully = true
       profileCleanupRetryMode = nil
@@ -3968,7 +4004,7 @@ final class AppModel {
     }
   }
 
-  private func runStartSequence(startRequestID: UUID? = nil) async throws {
+  private func runStartSequence(startRequestID: UUID? = nil, onLaunch: Bool = false) async throws {
     cancelPendingPreviewRuntimeStart()
     if previewRuntimeActive {
       let previewStopResult = await leavePreviewRuntimeResult()
@@ -4015,7 +4051,7 @@ final class AppModel {
     try checkStartRequest(startRequestID)
 
     if shouldUseTun {
-      let preparationState = await prepareTunHelperForStart()
+      let preparationState = onLaunch ? tunHelperPreparationState : await prepareTunHelperForStart()
       guard preparationState.isReady else {
         if preparationState.isFailure {
           throw AppError.helperResponse(preparationState.message)
@@ -4104,7 +4140,8 @@ final class AppModel {
       }
       try await networkExtensionController.startTransparentProxy(
         configuration: .clashMax(overrides: startSnapshot.overrides, routingSettings: networkExtensionSettings,
-                                 processRoutes: materialization.processRoutePlan.routes)
+                                 processRoutes: materialization.processRoutePlan.routes),
+        allowSetup: !onLaunch
       )
       if networkExtensionSettings.systemDNSOverrideEnabled {
         try await applyNetworkExtensionSystemDNS(networkExtensionSettings)
@@ -4234,6 +4271,7 @@ final class AppModel {
   }
 
   func stop() {
+    cancelLaunchConnection()
     guard !isVisualFixture else { return }
     discardProfileRestartIntent()
     clearNetworkPolicyRestoreSnapshotForUserChange()
@@ -4243,6 +4281,7 @@ final class AppModel {
   }
 
   func restart() {
+    cancelLaunchConnection()
     guard !isVisualFixture else { return }
     restart(preserveNetworkPolicyRestoreSnapshot: false)
   }
@@ -4278,6 +4317,7 @@ final class AppModel {
       // so this also orders Stop after an already-delivered TUN start.
       _ = await activeStartTask?.result
       _ = await activePreviewTask?.result
+      await launchRecoveryTask?.value
       let result = await stopRuntimeCoordinated(purpose)
       handleStopResult(result)
       lifecycleStopInFlight = false
@@ -4310,9 +4350,10 @@ final class AppModel {
     _ mode: ProxyRoutingMode,
     preserveNetworkPolicyRestoreSnapshotOnRestart: Bool = false
   ) {
+    if !preserveNetworkPolicyRestoreSnapshotOnRestart { cancelLaunchConnection() }
     guard proxyRoutingMode != mode else { return }
     appNotice = nil
-    let shouldRestart = isRunning || startInFlight
+    let shouldRestart = isRunning || startTask != nil || startInFlight
     if mode != .systemProxy, systemProxyEnabled {
       stopSystemProxyGuard()
       Task { @MainActor [weak self] in
@@ -4378,6 +4419,7 @@ final class AppModel {
     shouldRestart: Bool,
     preserveNetworkPolicyRestoreSnapshotOnRestart: Bool
   ) {
+    launchConnectionFailure = nil
     proxyRoutingMode = mode
     if mode == .tun {
       resumeInitialTunHelperPromptDeferralForExplicitAction()
@@ -4903,6 +4945,7 @@ final class AppModel {
   }
 
   func applyMatchingNetworkPolicyForCurrentNetwork() {
+    cancelLaunchConnection()
     networkPolicy.applyMatchingNetworkPolicyForCurrentNetwork()
   }
 
@@ -4920,27 +4963,129 @@ final class AppModel {
   }
 
   func applyNetworkPolicy(_ rule: NetworkPolicyRule) {
+    cancelLaunchConnection()
     networkPolicy.applyNetworkPolicy(rule)
   }
 
   /// Applies the current network's policy and returns the outcome, awaited (roadmap B3).
   func applyMatchingNetworkPolicyForCurrentNetworkAndWait() async -> NetworkPolicyApplyOutcome {
-    await networkPolicy.applyMatchingNetworkPolicyForCurrentNetworkAndWait()
+    cancelLaunchConnection()
+    return await networkPolicy.applyMatchingNetworkPolicyForCurrentNetworkAndWait()
   }
 
   private func clearNetworkPolicyRestoreSnapshotForUserChange() {
+    cancelLaunchConnection()
     networkPolicy.clearNetworkPolicyRestoreSnapshotForUserChange()
   }
 
   private func waitForRuntimeStartAttempt() async {
-    for _ in 0..<80 {
-      guard startInFlight else { return }
-      do {
-        try await Task.sleep(nanoseconds: 50_000_000)
-      } catch {
+    await deferredProfileLifecycleCommand?.value
+    _ = await startTask?.result
+  }
+
+  func handleProcessLaunch(event: NSAppleEventDescriptor?, warmupAllowed: Bool = AppLaunchWarmupPolicy.shouldRunForCurrentProcess) {
+    guard warmupAllowed, !isVisualFixture, !didHandleProcessLaunch else { return }
+    didHandleProcessLaunch = true
+    if LaunchAtLoginRepairLaunchGate.shouldRun {
+      repairLaunchAtLoginRegistrationOnLaunch()
+    }
+    if AppLaunchSource.isCommandLaunch(event) { launchSuperseded = true }
+    if autoConnectOnLaunch || launchSuperseded {
+      networkPolicy.beginLaunchDecision()
+    }
+    startNetworkEnvironmentMonitoring()
+    if launchSuperseded {
+      _ = networkPolicy.matchingLaunchRule()
+      networkPolicy.finishLaunchDecision()
+      return
+    }
+    guard autoConnectOnLaunch else {
+      warmTunHelperRegistrationOnLaunch()
+      warmPreviewRuntimeOnLaunch()
+      return
+    }
+
+    launchConnectionTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer {
+        launchConnectionTask = nil
+        networkPolicy.finishLaunchDecision()
+        if !Task.isCancelled, launchConnectionFailure == nil { warmPreviewRuntimeOnLaunch() }
+      }
+      await waitForLaunchInitialization()
+      guard !Task.isCancelled else { return }
+      let rule = networkPolicy.matchingLaunchRule()
+      if let launchRecoveryError {
+        launchConnectionFailure = launchRecoveryError
         return
       }
+      guard canConnectOnLaunch else { return }
+      let failure: String?
+      if let rule {
+        let outcome = await networkPolicy.applyLaunchRule(rule) { [self] rule in
+          // No interactive mode transition or helper installation during a launch.
+          if proxyRoutingMode != rule.proxyRoutingMode { proxyRoutingMode = rule.proxyRoutingMode }
+          return rule.autoStartRuntime ? await connectOnLaunch() : nil
+        }
+        if case let .failed(message) = outcome { failure = message } else { failure = nil }
+      } else {
+        failure = await connectOnLaunch()
+      }
+      guard !Task.isCancelled else { return }
+      if let failure {
+        launchConnectionFailure = failure
+        if lastError != failure { lastError = failure }
+      }
     }
+  }
+
+  private var canConnectOnLaunch: Bool {
+    !Task.isCancelled && !hasRuntimeToStop && startTask == nil && !startInFlight
+      && stopTask == nil && lifecycleStopTask == nil && pendingStartAfterStop == nil
+      && tunHelperPID == nil && profileCleanupRetryMode == nil && profileCoordinator.activatingProfileID == nil
+      && !systemProxy.needsTerminationCleanup && !systemProxyController.hasManagedSystemDNSState
+      && (runtimeOwner == .stopped || runtimeOwner == .preview)
+  }
+
+  private func connectOnLaunch() async -> String? {
+    if let blocker = intentStartBlocker { return blocker }
+    let mode = proxyRoutingMode
+    switch mode {
+    case .systemProxy:
+      break
+    case .tun:
+      await tunHelperPreparationTask?.value
+      guard canConnectOnLaunch else { return nil }
+      if let guidance = intentTunHelperStage.guidanceMessage {
+        deferInitialTunHelperPromptDuringSilentStart()
+        return guidance
+      }
+      if let failure = await probeAuthorizedTunHelper(requireStopped: true) { return failure }
+    case .neProxy:
+      if let failure = await networkExtensionController.automaticStartBlocker() { return failure }
+    }
+    guard canConnectOnLaunch, proxyRoutingMode == mode else { return nil }
+    start(userInitiated: false, onLaunch: true)
+    _ = await startTask?.result
+    return isRunning ? nil : lastError ?? String(localized: "ClashMax did not start.")
+  }
+
+  func waitForLaunchInitialization() async {
+    if let profileInitializationTask {
+      await profileInitializationTask.value
+    } else {
+      await profileStore.waitForManifestLoad()
+    }
+    await launchRecoveryTask?.value
+  }
+
+  func cancelLaunchConnection() {
+    launchSuperseded = true
+    guard let launchConnectionTask, !launchConnectionTask.isCancelled else { return }
+    launchConnectionTask.cancel()
+    self.launchConnectionTask = nil
+    _ = networkPolicy.matchingLaunchRule()
+    networkPolicy.finishLaunchDecision()
   }
 
   func registerHelper() {
@@ -4949,7 +5094,7 @@ final class AppModel {
   }
 
   func warmTunHelperRegistrationOnLaunch() {
-    guard !isVisualFixture else { return }
+    guard !isVisualFixture, !autoConnectOnLaunch else { return }
     guard !didWarmTunHelperRegistrationOnLaunch else { return }
     let serviceStatus = helperClient.serviceStatus
     if shouldDeferInitialTunHelperPromptDuringSilentStart(serviceStatus) {
@@ -4986,7 +5131,7 @@ final class AppModel {
   }
 
   func evaluateInitialTunHelperPromptOnLaunch() {
-    guard !isVisualFixture else { return }
+    guard !isVisualFixture, !autoConnectOnLaunch else { return }
     guard !settings.initialTunHelperPromptHandled else {
       initialTunHelperPrompt = nil
       return
@@ -5556,9 +5701,7 @@ final class AppModel {
     settings.openLoginItemsSettings()
   }
 
-  /// One-shot launch-time repair of the login-item registration. SwiftUI calls
-  /// the warmup block from every scene's onAppear, so the guard keeps repeated
-  /// appearances from re-querying SMAppService.
+  /// One-shot launch-time repair of the login-item registration.
   func repairLaunchAtLoginRegistrationOnLaunch() {
     guard !launchAtLoginRepairAttempted else { return }
     launchAtLoginRepairAttempted = true
@@ -7096,27 +7239,24 @@ final class AppModel {
     systemProxy.stopGuard()
   }
 
-  private func recoverDanglingManagedDNSIfNeeded() {
-    guard systemProxyController.hasManagedSystemDNSState else { return }
-    Task { @MainActor [weak self] in
-      guard let self else { return }
-      setNetworkExtensionSystemDNSState(.restoring)
-      setTunSystemDNSState(.restoring)
-      do {
-        let result = try await systemProxyController.restoreDNS()
-        let restoredState: SystemDNSOverrideState = result.restoredSnapshotCount > 0 ? .restored : .inactive
-        setNetworkExtensionSystemDNSState(restoredState)
-        setTunSystemDNSState(restoredState)
-        if result.restoredSnapshotCount > 0 {
-          appendAppLog(level: "info", message: "Managed system DNS restored from a previous run for \(result.restoredSnapshotCount) service(s).")
-        }
-      } catch {
-        let message = UserFacingError.message(for: error)
-        setNetworkExtensionSystemDNSState(.restoreFailed(message))
-        setTunSystemDNSState(.restoreFailed(message))
-        lastError = "Could not restore managed DNS settings from a previous run: \(message)"
+  private func recoverDanglingManagedDNSIfNeeded() async -> String? {
+    setNetworkExtensionSystemDNSState(.restoring)
+    setTunSystemDNSState(.restoring)
+    do {
+      let result = try await systemProxyController.restoreDNS()
+      let restoredState: SystemDNSOverrideState = result.restoredSnapshotCount > 0 ? .restored : .inactive
+      setNetworkExtensionSystemDNSState(restoredState)
+      setTunSystemDNSState(restoredState)
+      if result.restoredSnapshotCount > 0 {
+        appendAppLog(level: "info", message: "Managed system DNS restored from a previous run for \(result.restoredSnapshotCount) service(s).")
       }
+    } catch {
+      let message = UserFacingError.message(for: error)
+      setNetworkExtensionSystemDNSState(.restoreFailed(message))
+      setTunSystemDNSState(.restoreFailed(message))
+      return "Could not restore managed DNS settings from a previous run: \(message)"
     }
+    return nil
   }
 
   private var shouldStopNetworkExtensionRuntime: Bool {
@@ -7270,7 +7410,9 @@ final class AppModel {
   }
 
   var needsTerminationCleanup: Bool {
-    lifecycleStopInFlight
+    launchConnectionTask != nil || launchRecoveryTask != nil || startTask != nil || previewTask != nil
+      || deferredProfileLifecycleCommand != nil
+      || lifecycleStopInFlight
       || lifecycleStopTask != nil
       || startInFlight
       || isCoreRunning
@@ -7288,6 +7430,7 @@ final class AppModel {
 
   @discardableResult
   func prepareForTermination() async -> Bool {
+    cancelLaunchConnection()
     discardProfileRestartIntent()
     previewRuntimeRequested = false
     pendingStartAfterStop = nil
@@ -7312,6 +7455,7 @@ final class AppModel {
     cancelTunHelperPreparation(resetState: false)
     _ = await activeStartTask?.result
     _ = await activePreviewTask?.result
+    await launchRecoveryTask?.value
     let result = await stopRuntimeCoordinated(.termination)
     handleStopResult(result)
     lifecycleStopInFlight = false
@@ -7372,7 +7516,7 @@ final class AppModel {
 
   private func canStartPreviewRuntime(profilePreviewGroups groups: [ProxyGroup]? = nil) -> Bool {
     !isVisualFixture && previewRuntimeRequested
-      && !startInFlight
+      && launchConnectionTask == nil && startTask == nil && !startInFlight
       && !isCoreRunning
       && profileStore.activeProfile != nil
       && readinessIssue == nil
@@ -8689,25 +8833,22 @@ final class AppModel {
     profileCoordinator.loadSelectionsForActiveProfile()
   }
 
-  private func recoverDanglingSystemProxyIfNeeded() {
-    systemProxy.recoverDanglingIfNeeded(
-      settingsProvider: { [weak self] in
-        guard let self else {
-          let fallbackPort = RuntimeOverrides.defaultForLaunch().mixedPort
-          return (.default, fallbackPort, [fallbackPort, AppModel.previewRuntimeMixedPort])
-        }
-        if let snapshot = settings.appliedRuntimeSettingsSnapshot {
-          return (snapshot.systemProxySettings, snapshot.overrides.mixedPort, knownLocalProxyPorts())
-        }
-        return (systemProxySettings, overrides.mixedPort, knownLocalProxyPorts())
-      },
-      onRecovered: { [weak self] in
-        self?.appendAppLog(level: "info", message: "Cleared stale System Proxy settings left by a previous ClashMax session after restore verification.")
-      },
-      onError: { [weak self] error in
-        self?.lastError = "Could not verify stale System Proxy settings from a previous ClashMax session: \(UserFacingError.message(for: error))"
+  private func recoverDanglingSystemProxyIfNeeded() async -> String? {
+    let snapshot = settings.appliedRuntimeSettingsSnapshot
+    do {
+      let result = try await systemProxy.restore(
+        settings: snapshot?.systemProxySettings ?? systemProxySettings,
+        mixedPort: snapshot?.overrides.mixedPort ?? overrides.mixedPort,
+        additionalPorts: knownLocalProxyPorts(),
+        disableWhenNoSnapshot: false
+      )
+      if result.didFallbackDisable {
+        appendAppLog(level: "info", message: "Cleared stale System Proxy settings left by a previous ClashMax session after restore verification.")
       }
-    )
+      return nil
+    } catch {
+      return "Could not verify stale System Proxy settings from a previous ClashMax session: \(UserFacingError.message(for: error))"
+    }
   }
 }
 
@@ -8960,7 +9101,8 @@ extension AppModel {
 /// `clashmax://` URL and returning before anything ran.
 extension AppModel: ClashMaxIntentControlling {
   var intentLifecyclePhase: ClashMaxIntentLifecyclePhase {
-    if profileCoordinator.activatingProfileID != nil || startTask != nil || startInFlight || lifecycleStopInFlight || stopTask != nil
+    if profileCoordinator.activatingProfileID != nil || deferredProfileLifecycleCommand != nil
+      || startTask != nil || startInFlight || lifecycleStopInFlight || stopTask != nil
       || pendingStartAfterStop != nil || tunLaunchInFlight || tunStartAwaitingHelperReply
     {
       return .transitioning
@@ -9010,18 +9152,20 @@ extension AppModel: ClashMaxIntentControlling {
   }
 
   func prepareTunHelperForIntent() async -> String? {
-    if tunHelperPreparationState.allowsStartAttempt {
+    if tunHelperPreparationState.isReady { return nil }
+    return await probeAuthorizedTunHelper(requireStopped: false)
+  }
+
+  private func probeAuthorizedTunHelper(requireStopped: Bool) async -> String? {
+    tunHelperPreparationState = .checking
+    // Unlike prepareForTunnelStart, this probe never registers or repairs the service.
+    let state = await helperClient.currentPreparationState(requireStopped: requireStopped)
+    guard !Task.isCancelled else {
+      if tunHelperPreparationState == .checking { tunHelperPreparationState = .idle }
       return nil
     }
-    tunHelperPreparationTask?.cancel()
-    tunHelperPreparationTask = nil
-    tunHelperPreparationState = .checking
-    // No System Settings detour from a Shortcut: approval is ruled out before this runs, and a
-    // window opening in the middle of an automation is not an answer.
-    let state = await helperClient.prepareForTunnelStart(openSystemSettingsWhenApprovalRequired: false)
     applyTunHelperPreparationState(state)
-    await updateTunHelperStatusDetail()
-    return state.allowsStartAttempt ? nil : state.message
+    return state.isReady ? nil : state.message
   }
 
   func setSystemProxyEnabledForIntent(_ enabled: Bool) async throws {
@@ -9040,7 +9184,7 @@ extension AppModel: ClashMaxIntentControlling {
     pendingRoutingModeTask = nil
     guard proxyRoutingMode != mode else { return }
     appNotice = nil
-    let shouldRestart = isRunning || startInFlight
+    let shouldRestart = isRunning || startTask != nil || startInFlight
     if mode != .systemProxy, systemProxyEnabled {
       stopSystemProxyGuard()
       let switched = await leaveSystemProxyThenApplyRoutingMode(

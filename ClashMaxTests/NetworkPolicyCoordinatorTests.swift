@@ -51,6 +51,32 @@ final class NetworkPolicyCoordinatorTests: XCTestCase {
     XCTAssertEqual(fixture.recorder.routingModes.first?.preserveRestoreSnapshot, true, "an automatic apply keeps the restore snapshot")
   }
 
+  func testInitialNetworkEventAndActivationDoNotReplayLaunchRuleButLeavingAndReturningDoes() async throws {
+    let provider = CountingNetworkProvider(ssid: "corpnet")
+    let rule = officeRule()
+    let fixture = try makeCoordinator(provider: provider, rules: [rule])
+    let coordinator = fixture.coordinator
+    coordinator.beginLaunchDecision()
+    coordinator.handleNetworkEnvironmentMayHaveChanged(reason: "path")
+    let match = try XCTUnwrap(coordinator.matchingLaunchRule())
+    _ = await coordinator.applyLaunchRule(match) { rule in
+      fixture.recorder.proxyRoutingMode = rule.proxyRoutingMode
+      return nil
+    }
+    coordinator.finishLaunchDecision()
+    coordinator.handleNetworkEnvironmentMayHaveChanged(reason: "activation")
+    await settle(0.85)
+    XCTAssertTrue(fixture.recorder.routingModes.isEmpty)
+    XCTAssertEqual(coordinator.lastAppliedNetworkPolicyID, rule.id)
+    provider.ssid = "home"
+    coordinator.handleNetworkEnvironmentMayHaveChanged(reason: "ssid")
+    await waitUntil { coordinator.lastAppliedNetworkPolicyID == nil }
+    provider.ssid = "corpnet"
+    coordinator.handleNetworkEnvironmentMayHaveChanged(reason: "ssid")
+    await waitUntil { coordinator.lastAppliedNetworkPolicyID == rule.id }
+    XCTAssertEqual(fixture.recorder.routingModes.map(\.mode), [.systemProxy, .tun])
+  }
+
   func testStoppingMonitoringCancelsAPendingDebouncedApply() async throws {
     let provider = CountingNetworkProvider(ssid: "corpnet")
     let fixture = try makeCoordinator(provider: provider, rules: [officeRule()])

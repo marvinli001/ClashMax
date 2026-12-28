@@ -139,6 +139,7 @@ final class PersistedSettingsStore {
   /// Fired after `globalShortcutSettings` changes. Assigned by `AppModel.init`.
   @ObservationIgnored var onGlobalShortcutSettingsChange: ((GlobalShortcutSettings) -> Void)?
 
+  static let autoConnectOnLaunchDefaultsKey = "io.github.clashmax.autoConnectOnLaunch"
   static let silentStartDefaultsKey = "io.github.clashmax.silentStart"
   static let launchAtLoginDesiredDefaultsKey = "io.github.clashmax.launchAtLoginDesired"
   static let initialTunHelperPromptHandledDefaultsKey = "io.github.clashmax.initialTunHelperPromptHandled"
@@ -288,6 +289,7 @@ final class PersistedSettingsStore {
   func refreshLaunchSettings() {
     let refreshed = LaunchSettings(
       launchAtLogin: Self.isLoginItemRegistered(loginItemService.status),
+      autoConnectOnLaunch: defaults.bool(forKey: Self.autoConnectOnLaunchDefaultsKey),
       silentStart: defaults.bool(forKey: Self.silentStartDefaultsKey),
       statusMessage: Self.loginItemStatusMessage(for: loginItemService.status)
     )
@@ -328,6 +330,11 @@ final class PersistedSettingsStore {
       status: loginItemService.status
     ) else { return }
     try? loginItemService.register()
+    refreshLaunchSettings()
+  }
+
+  func setAutoConnectOnLaunch(_ enabled: Bool) {
+    defaults.set(enabled, forKey: Self.autoConnectOnLaunchDefaultsKey)
     refreshLaunchSettings()
   }
 

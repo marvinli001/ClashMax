@@ -4,6 +4,24 @@ import ServiceManagement
 import XCTest
 
 final class MenuBarRuntimePresentationTests: XCTestCase {
+  func testLaunchFailureTakesPriorityOverPreviewAndGenericReadiness() {
+    let failure = "Approve the helper in Login Items."
+    for preview in [true, false] {
+      assertPresentation(
+        MenuBarRuntimePresentation(
+          previewRuntimeActive: preview,
+          dashboardRuntimeState: .stopped,
+          runtimeOwner: preview ? .preview : .stopped,
+          launchFailure: failure
+        ),
+        title: String(localized: "Auto-Connect Failed"),
+        detail: failure,
+        symbolName: "exclamationmark.triangle.fill",
+        showsTraffic: false
+      )
+    }
+  }
+
   func testPresentationTitlesCoverMenuBarRuntimeStates() {
     assertPresentation(
       MenuBarRuntimePresentation(dashboardRuntimeState: .stopped, runtimeOwner: .stopped),

@@ -218,6 +218,15 @@ final class AppActivationPolicyTests: XCTestCase {
     )
   }
 
+  func testCommandLaunchDoesNotCompeteWithAutomaticStartup() {
+    XCTAssertFalse(AppLaunchSource.isCommandLaunch(nil))
+    XCTAssertFalse(AppLaunchSource.isCommandLaunch(Self.launchEvent()))
+    XCTAssertTrue(AppLaunchSource.isCommandLaunch(Self.launchEvent(eventClass: AEEventClass(kInternetEventClass), eventID: AEEventID(kAEGetURL))))
+    let service = Self.launchEvent()
+    service.setParam(NSAppleEventDescriptor(enumCode: OSType(keyAELaunchedAsServiceItem)), forKeyword: OSType(keyAEPropData))
+    XCTAssertTrue(AppLaunchSource.isCommandLaunch(service))
+  }
+
   func testMissingLaunchEventIsNotALoginItemLaunch() {
     XCTAssertFalse(AppLaunchSource.isLoginItemLaunch(nil))
   }

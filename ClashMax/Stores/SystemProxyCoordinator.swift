@@ -94,31 +94,6 @@ final class SystemProxyCoordinator {
     return result
   }
 
-  func recoverDanglingIfNeeded(
-    settingsProvider: @escaping @MainActor () -> (settings: SystemProxySettings, mixedPort: Int, additionalPorts: Set<Int>),
-    onRecovered: @escaping @MainActor () -> Void,
-    onError: @escaping @MainActor (Error) -> Void
-  ) {
-    guard defaults.bool(forKey: Self.managedDefaultsKey) else { return }
-    Task { @MainActor [weak self] in
-      guard let self else { return }
-      do {
-        let values = settingsProvider()
-        let result = try await restore(
-          settings: values.settings,
-          mixedPort: values.mixedPort,
-          additionalPorts: values.additionalPorts,
-          disableWhenNoSnapshot: false
-        )
-        if result.didFallbackDisable {
-          onRecovered()
-        }
-      } catch {
-        onError(error)
-      }
-    }
-  }
-
   private func startGuardLoop(
     intervalSeconds: Int,
     onWarning: @escaping @MainActor (String) -> Void,

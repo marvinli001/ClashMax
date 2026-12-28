@@ -41,6 +41,7 @@ struct SettingsSearchEntry: Identifiable, Equatable {
     .init(category: .general, title: "Language"),
     .init(category: .general, title: "Menu Bar Traffic Speed"),
     .init(category: .general, title: "Launch at Login"),
+    .init(category: .general, title: "Auto-Connect on Launch"),
     .init(category: .general, title: "Silent Start"),
     .init(category: .general, title: "Login Item Status"),
     .init(category: .shortcuts, title: "Shortcuts"),
@@ -256,6 +257,15 @@ struct SettingsView: View {
               isOn: Binding(
                 get: { settings.launchSettings.launchAtLogin },
                 set: { appModel.setLaunchAtLogin($0) }
+              )
+            )
+
+            SettingsToggleRow(
+              "Auto-Connect on Launch",
+              description: "Automatically start the proxy using the selected profile and routing mode when ClashMax launches.",
+              isOn: Binding(
+                get: { settings.launchSettings.autoConnectOnLaunch },
+                set: { settings.setAutoConnectOnLaunch($0) }
               )
             )
 
