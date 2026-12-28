@@ -1,17 +1,17 @@
 {
   "upstream": "https://github.com/MetaCubeX/mihomo",
-  "version": "v1.19.34",
+  "version": "v1.19.36",
   "license": "GPL-3.0",
   "artifact": "mihomo",
   "artifactNote": "The assets below are merged into a single universal Resources/Core/mihomo by script/install_mihomo_core.sh.",
   "assets": [
     {
-      "name": "mihomo-darwin-arm64-v1.19.34.gz",
-      "sha256": "1a7a20eca63fbbaec90137717465bfde488d0db2a3a79b8fadebf9b2545b6e4c"
+      "name": "mihomo-darwin-arm64-v1.19.36.gz",
+      "sha256": "49ef7ee8877093f645c1c3b233af7846411591fca2c02c95e9626ae558536acb"
     },
     {
-      "name": "mihomo-darwin-amd64-v1.19.34.gz",
-      "sha256": "089b033be801ff365b6558851115238b443b237433aa0841bc3fa41ad75a3927"
+      "name": "mihomo-darwin-amd64-v1.19.36.gz",
+      "sha256": "d6a4947b68651be583b503eac1e7bd1f5e3e735e338c373738c6673a423cac95"
     }
   ]
 }
